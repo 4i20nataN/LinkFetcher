@@ -14,6 +14,7 @@ import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import com.yausername.youtubedl_android.YoutubeDLResponse
 import org.json.JSONArray
@@ -25,6 +26,15 @@ private const val TAG = "YtDlpPlugin"
 // Reuso do dump persistido pelo probe. Casa com o cache JS (10 min) para
 // não devolver metadados mais velhos do que a própria sessão devolveria.
 private const val PROBE_INFO_CACHE_TTL_MS = 10 * 60_000L
+// yt-dlp 2026.12 usa `tv_samsung` + desafio JS por padrão quando há runtime
+// JS (o youtubedl-android injeta QuickJS): no armv7 o QuickJS fica minutos no
+// desafio. `visionos` é o client JSLESS do próprio yt-dlp (48 formatos até
+// 4K no teste de host, sem executar o solver JS).
+private const val MOBILE_YOUTUBE_EXTRACTOR_ARGS =
+    "youtube:player_client=visionos;skip=translated_subs"
+
+private fun isYouTubeUrl(url: String): Boolean =
+    url.contains("youtube.com") || url.contains("youtu.be") || url.contains("youtube-nocookie.com")
 
 // Fonte canônica: este arquivo + os demais `*.kt` de `src-tauri/android-plugin/`
 // são copiados para `gen/` pelo `scripts/sync-android-plugin.mjs` (o CI
@@ -99,9 +109,10 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
         executor.execute cmd@{
             val t0 = System.currentTimeMillis()
             ensureInitialized()
-            // `init` só extrai o env Python. O 1º `--dump-json` ainda paga o
-            // zipimport do yt-dlp (~1s em aparelho fraco). Rodar `--version`
-            // aqui aquece o zipapp sem rede, tirando esse custo da 1ª análise.
+            // Extrai o zipapp do yt-dlp para diretório (YtDlpFast); o
+            // `--version` termina de compilar os módulos básicos em
+            // `__pycache__`, fora da 1ª análise.
+            YtDlpFast.prepare(activity.applicationContext)
             try {
                 val warm = YoutubeDLRequest(emptyList<String>())
                 warm.addOption("--version")
@@ -143,12 +154,26 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
             android.system.Os.setenv("PYTHONUNBUFFERED", "1", true)
         } catch (_: Exception) { /* sem efeito no progresso ao vivo */
         }
-        try {
-            val ctx = activity.applicationContext
-            YoutubeDL.getInstance().init(ctx)
-            FFmpeg.getInstance().init(ctx)
-        } catch (e: Exception) {
-            Log.d(TAG, "ensureInitialized aviso: ${e.message}")
+        val ctx = activity.applicationContext
+        if (!engineReady) {
+            synchronized(this) {
+                if (!engineReady) {
+                    try {
+                        // `init` e `updateYoutubeDL` são synchronized no
+                        // singleton da lib: calls repetidos aqui bloqueavam
+                        // probe/download enquanto o update de boot segurava o
+                        // lock. MainActivity marca engineReady após o init.
+                        YoutubeDL.getInstance().init(ctx)
+                        FFmpeg.getInstance().init(ctx)
+                        engineReady = true
+                    } catch (e: Throwable) {
+                        // Throwable: init do Python pode falhar com Error.
+                        // Não deixa a thread do executor morrer sem resolver
+                        // o invoke (UI ficaria em "Analisando…" para sempre).
+                        Log.d(TAG, "ensureInitialized aviso: ${e.message}")
+                    }
+                }
+            }
         }
     }
 
@@ -165,7 +190,12 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
             val status = YoutubeDL.getInstance()
                 .updateYoutubeDL(activity.applicationContext, YoutubeDL.UpdateChannel.STABLE)
             Log.i(TAG, "yt-dlp self-update sob demanda: $status")
-            status == YoutubeDL.UpdateStatus.DONE
+            if (status == YoutubeDL.UpdateStatus.DONE) {
+                // Novo zipapp: reextrai para o diretório rápido antes do retry
+                // (sem isso o retry ainda rodaria a versão antiga em cache).
+                YtDlpFast.prepare(activity.applicationContext)
+                true
+            } else false
         } catch (e: Throwable) {
             Log.w(TAG, "yt-dlp self-update sob demanda falhou: ${e.message}")
             false
@@ -233,6 +263,7 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                 }
             }
             ensureInitialized()
+            YtDlpFast.prepare(activity.applicationContext)
             val t0 = System.currentTimeMillis()
             try {
                 fun runProbe(): YoutubeDLResponse {
@@ -241,16 +272,12 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                     request.addOption("--no-download")
                     request.addOption("--no-playlist")
                     request.addOption("--no-warnings")
-                    // NÃO forçar `player_client` aqui. Medido com o yt-dlp
-                    // 2026.08.19 na mesma rede: `player_client=android,web`
-                    // devolve 1 formato em vez de 24 (o client android exige
-                    // PO token e o web não é consultado quando ele responde).
-                    // Com 1 formato os presets 720p/1080p/4K morrem com
-                    // "format not available" e a UI mente sobre as resoluções.
+                    // `visionos` é JSLESS: evita o QuickJS (que travava >120s
+                    // no desafio JS do client `tv_samsung` padrão no armv7).
                     // `skip=translated_subs` só evita buscar traduções de
                     // legenda: menos trabalho no extrator, zero formatos a menos.
-                    if (args.url.contains("youtube.com") || args.url.contains("youtu.be")) {
-                        request.addOption("--extractor-args", "youtube:skip=translated_subs")
+                    if (isYouTubeUrl(args.url)) {
+                        request.addOption("--extractor-args", MOBILE_YOUTUBE_EXTRACTOR_ARGS)
                     }
                     request.addOption("--socket-timeout", "10")
                     request.addOption("--retries", "1")
@@ -259,14 +286,20 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                     }
                     return YoutubeDL.getInstance().execute(request, "probe-${System.nanoTime()}")
                 }
-                var response = runProbe()
-                // Extrator velho (ex.: Instagram): atualiza 1x e repete.
-                if (response.exitCode != 0 &&
-                    YtDlpParsing.looksStaleExtractor(response.err.ifBlank { response.out }) &&
-                    refreshYtDlpOnce()
-                ) {
-                    Log.i(TAG, "probe: repetindo após self-update do yt-dlp")
+                // A lib lança YoutubeDLException em exit != 0 (não retorna
+                // response com exitCode): captura para o auto-update do
+                // extrator e devolve a mensagem real em erro.
+                var response: YoutubeDLResponse
+                try {
                     response = runProbe()
+                } catch (e: YoutubeDLException) {
+                    val msg = e.message ?: ""
+                    if (YtDlpParsing.looksStaleExtractor(msg) && refreshYtDlpOnce()) {
+                        Log.i(TAG, "probe: repetindo após self-update do yt-dlp")
+                        response = runProbe()
+                    } else {
+                        throw e
+                    }
                 }
                 Log.i(TAG, "probe em ${System.currentTimeMillis() - t0}ms exit=${response.exitCode}")
                 if (response.exitCode != 0) {
@@ -302,6 +335,7 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
         }
         executor.execute cmd@{
             ensureInitialized()
+            YtDlpFast.prepare(activity.applicationContext)
             try {
                 fun runPlaylist(): YoutubeDLResponse {
                     val request = YoutubeDLRequest(args.url)
@@ -317,14 +351,17 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                     }
                     return YoutubeDL.getInstance().execute(request, "playlist-${System.nanoTime()}")
                 }
-                var response = runPlaylist()
-                // Extrator velho: atualiza 1x e repete (mesma auto-cura do probe).
-                if (response.exitCode != 0 && response.out.isBlank() &&
-                    YtDlpParsing.looksStaleExtractor(response.err.ifBlank { response.out }) &&
-                    refreshYtDlpOnce()
-                ) {
-                    Log.i(TAG, "probePlaylist: repetindo após self-update do yt-dlp")
+                var response: YoutubeDLResponse
+                try {
                     response = runPlaylist()
+                } catch (e: YoutubeDLException) {
+                    val msg = e.message ?: ""
+                    if (YtDlpParsing.looksStaleExtractor(msg) && refreshYtDlpOnce()) {
+                        Log.i(TAG, "probePlaylist: repetindo após self-update do yt-dlp")
+                        response = runPlaylist()
+                    } else {
+                        throw e
+                    }
                 }
                 if (response.exitCode != 0 && response.out.isBlank()) {
                     invoke.reject(YtDlpParsing.cleanError(response.err.ifBlank { response.out }))
@@ -375,6 +412,7 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
         }
         executor.execute cmd@{
             ensureInitialized()
+            YtDlpFast.prepare(activity.applicationContext)
             try {
                 val max = args.maxResults ?: 10
                 val request = YoutubeDLRequest(YtDlpParsing.buildSearchQuery(args.platform, args.query, max))
@@ -501,6 +539,7 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
         }
         downloadExecutor.execute cmd@{
             ensureInitialized()
+            YtDlpFast.prepare(activity.applicationContext)
             ensureNotificationPermission()
             val startMs = System.currentTimeMillis()
             // Todos os destinos vistos (download + pós-processamento): o último
@@ -550,7 +589,22 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                 }
             }
             // Uma rodada do yt-dlp embarcado com toda a ingestão de progresso.
-            fun runArgv(argv: List<String>): YoutubeDLResponse {
+            fun runArgv(rawArgv: List<String>): YoutubeDLResponse {
+                // YouTube no mobile: força o client JSLESS também na extração
+                // do download (sem cache ou após falha do info-cache), para o
+                // QuickJS não segurar o início do download. Caminho de cache
+                // (`--load-info-json`) não tem `--`, então passa intacto.
+                val argv = if (isYouTubeUrl(args.url) &&
+                    rawArgv.lastIndexOf("--") >= 0 &&
+                    !rawArgv.any { it.contains("youtube:", true) && it.contains("player_client=", true) }
+                ) {
+                    val out = rawArgv.toMutableList()
+                    out.addAll(
+                        rawArgv.lastIndexOf("--"),
+                        listOf("--extractor-args", MOBILE_YOUTUBE_EXTRACTOR_ARGS)
+                    )
+                    out
+                } else rawArgv
                 val request = YoutubeDLRequest(emptyList<String>())
                 request.addCommands(argv)
                 return YoutubeDL.getInstance().execute(request, args.processId) { libProgress, _, line ->
@@ -591,9 +645,6 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                     }
                 }
             }
-            // Erro já notificado à UI (troca por info-cache vencida): o
-            // desfecho da rodada final não emite o evento duas vezes.
-            var errorEmitted = false
             try {
                 activeJobs[args.processId] = startMs
                 // Retry reusa o id: limpa desfecho da tentativa anterior para
@@ -605,22 +656,32 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                 // troca a extração por `--load-info-json`. Falhou (cache vencido,
                 // URL assinada expirada) → reexecuta com a URL normal.
                 val cachedArgv = swapArgvToInfoCache(args.argv, args.url)
-                var response = if (cachedArgv != null) {
+                var cachedResp: YoutubeDLResponse? = null
+                if (cachedArgv != null) {
                     Log.i(TAG, "execute ${args.processId}: usando info-cache (sem re-extração)")
-                    runArgv(cachedArgv)
-                } else runArgv(args.argv)
-                // Só o erro de saída religa a extração pela URL (um fallback por
-                // job): sem retry em "ok sem arquivo", que poderia renomear um
-                // `.part` pela metade como concluído.
-                if (cachedArgv != null && response.exitCode != 0) {
-                    Log.i(TAG, "execute ${args.processId}: info-cache falhou; repetindo com URL")
-                    errorEmitted = true // o erro da troca não vira evento duplicado na UI
-                    activeJobs[args.processId] = System.currentTimeMillis()
-                    response = runArgv(args.argv)
+                    // A lib lança YoutubeDLException em exit != 0 (não retorna
+                    // response com exitCode): captura para o fallback real à URL.
+                    cachedResp = try {
+                        runArgv(cachedArgv)
+                    } catch (e: YoutubeDLException) {
+                        Log.i(TAG, "execute ${args.processId}: info-cache falhou (${(e.message ?: "").take(160)}); repetindo com URL")
+                        null
+                    }
+                    if (cachedResp != null && cachedResp.exitCode != 0) {
+                        Log.i(TAG, "execute ${args.processId}: info-cache retornou exit=${cachedResp.exitCode}; repetindo com URL")
+                        cachedResp = null
+                    }
+                }
+                // Só falha da rodada cacheada religa a extração pela URL: sem
+                // retry em "ok sem arquivo", que poderia renomear um `.part`
+                // pela metade como concluído.
+                val response = cachedResp ?: run {
+                    if (cachedArgv != null) activeJobs[args.processId] = System.currentTimeMillis()
+                    runArgv(args.argv)
                 }
                 if (response.exitCode != 0) {
                     val msg = YtDlpParsing.cleanError(response.err.ifBlank { response.out })
-                    if (!errorEmitted) emitOnUi("yt-dlp-progress") {
+                    emitOnUi("yt-dlp-progress") {
                         put("id", args.processId)
                         put("type", "error")
                         put("message", msg)
@@ -649,7 +710,7 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                         Log.w(TAG, "execute ${args.processId} err-tail=${response.err.takeLast(600)}")
                     } catch (_: Exception) { /* diagnóstico best-effort */ }
                     val msg = "download concluído sem arquivo final"
-                    if (!errorEmitted) emitOnUi("yt-dlp-progress") {
+                    emitOnUi("yt-dlp-progress") {
                         put("id", args.processId)
                         put("type", "error")
                         put("message", msg)
@@ -686,7 +747,7 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
             } catch (e: Exception) {
                 Log.e(TAG, "execute ${args.processId} falhou", e)
                 val msg = (e.message ?: "Falha no download").take(500)
-                if (!errorEmitted) emitOnUi("yt-dlp-progress") {
+                emitOnUi("yt-dlp-progress") {
                     put("id", args.processId)
                     put("type", "error")
                     put("message", msg)
@@ -803,6 +864,15 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     companion object {
+        // MainActivity já rodou YoutubeDL.init + FFmpeg.init no boot; evita
+        // repetir o init synchronized (que esperava o update de boot).
+        @Volatile
+        private var engineReady = false
+
+        fun markEngineInitialized() {
+            engineReady = true
+        }
+
         // Lido pelo MainActivity antes do WebView/JS existir.
         fun updatesEnabledStored(activity: Activity): Boolean = try {
             activity.getSharedPreferences("linkfetcher", android.content.Context.MODE_PRIVATE)

@@ -15,6 +15,7 @@ class MainActivity : TauriActivity() {
     try {
       YoutubeDL.getInstance().init(applicationContext)
       FFmpeg.getInstance().init(applicationContext)
+      YtDlpPlugin.markEngineInitialized()
       Log.i("LinkFetcher", "YoutubeDL e FFmpeg inicializados com sucesso no Android")
       // yt-dlp embarcado envelhece rápido (quebra extração): atualiza em
       // background, sem travar a UI; falha de rede só mantém o embarcado.
