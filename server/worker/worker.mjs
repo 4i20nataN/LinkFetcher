@@ -219,7 +219,7 @@ export async function verifySignature({ secret, signatureHeader, requestId, data
 }
 
 // --- Mercado Pago (fetch nativo; mesma conta do server/mp.mjs) ---
-async function createPixPayment(env, { amount, email, externalReference, notificationUrl, idempotencyKey }) {
+async function createPixPayment(env, { amount, email, externalReference, notificationUrl, idempotencyKey, description }) {
   if (!env.MP_ACCESS_TOKEN) throw new Error('MP_ACCESS_TOKEN ausente');
   const exp = new Date(Date.now() + 35 * 60_000);
   const res = await fetch(`${MP_API}/v1/payments`, {
@@ -231,7 +231,7 @@ async function createPixPayment(env, { amount, email, externalReference, notific
     },
     body: JSON.stringify({
       transaction_amount: Number(amount),
-      description: 'LinkFetcher PRO mensal',
+      description: description || 'LinkFetcher PRO',
       payment_method_id: 'pix',
       payer: { email },
       external_reference: externalReference,
@@ -608,7 +608,7 @@ button{background:#059669;color:#fff;border:none;font-weight:bold;cursor:pointer
 <h1>LinkFetcher PRO — vendas</h1>
 <div id="login">
 <input id="pw" type="password" placeholder="Senha do painel" autocomplete="off"/>
-<button onclick="enter()">Entrar</button>
+<button id="enterBtn">Entrar</button>
 </div>
 <div id="panel" style="display:none">
 <div class="cards" id="cards"></div>
@@ -616,10 +616,11 @@ button{background:#059669;color:#fff;border:none;font-weight:bold;cursor:pointer
 <tbody id="rows"></tbody></table>
 <p class="muted">Sem chaves aqui — só totais e status. Comprovante oficial: extrato do Mercado Pago.</p>
 </div>
-<script>
+<script nonce="__CSP_NONCE__">
 const key = sessionStorage.getItem('lf-admin');
 if (key) load(key);
 function enter(){ const v = document.getElementById('pw').value; sessionStorage.setItem('lf-admin', v); load(v); }
+document.getElementById('enterBtn').addEventListener('click', enter);
 async function load(k){
   const r = await fetch('/api/admin/sales', { headers: { 'x-admin-key': k } });
   if (r.status === 401) { sessionStorage.removeItem('lf-admin'); alert('Senha errada'); return; }
@@ -693,23 +694,24 @@ export default {
         const price = plan.price;
         const days = plan.days;
         // Anti-cobrança-dupla: e-mail com PRO ainda válido não gera Pix novo —
-        // reenvia a chave e avisa (409). Expirado segue como renovação.
-        const prev = await env.DB.prepare(
+        // reenvia a chave e avisa (409). Olha TODAS as compras recentes (não
+        // só a última paga): um anual vigente não pode ser ofuscado por um
+        // semanal mais novo já vencido. Expirado segue como renovação.
+        const prevRows = await env.DB.prepare(
           `SELECT * FROM checkouts
            WHERE lower(email) = ? AND status = 'paid' AND license_key IS NOT NULL
-           ORDER BY paid_at DESC LIMIT 1`,
-        ).bind(email).first();
+           ORDER BY paid_at DESC LIMIT 50`,
+        ).bind(email).all();
+        const prev = pickRecoverable(prevRows.results || [], Date.now());
         if (prev) {
           const validUntil = Date.parse(prev.paid_at || prev.created_at) + Number(prev.days || 30) * 86400_000;
-          if (validUntil > Date.now()) {
-            if (/@/.test(prev.email || '')) {
-              const r = await sendKeyEmail(env, { to: prev.email, key: prev.license_key, days: daysOf(env, prev), plan: planLabelOf(env, prev) });
-              prev.email_sent = r.sent ? 1 : 0;
-              prev.updated_at = new Date().toISOString();
-              await saveCheckout(env, prev);
-            }
-            return json({ error: 'already-paid', validUntil: new Date(validUntil).toISOString() }, 409);
+          if (/@/.test(prev.email || '')) {
+            const r = await sendKeyEmail(env, { to: prev.email, key: prev.license_key, days: daysOf(env, prev), plan: planLabelOf(env, prev) });
+            prev.email_sent = r.sent ? 1 : 0;
+            prev.updated_at = new Date().toISOString();
+            await saveCheckout(env, prev);
           }
+          return json({ error: 'already-paid', validUntil: new Date(validUntil).toISOString() }, 409);
         }
         const checkoutId = crypto.randomUUID();
         const base = (env.BASE_URL || url.origin).replace(/\/$/, '');
@@ -730,6 +732,7 @@ export default {
             externalReference: `lf-${checkoutId}`,
             notificationUrl: `${base}/api/webhook/mercadopago`,
             idempotencyKey: checkoutId,
+            description: `LinkFetcher PRO ${plan.label}`,
           });
         } catch (err) {
           console.error('mp-create:', err?.message || err);
@@ -862,11 +865,14 @@ export default {
 
       // Painel de vendas (dono): HTML + JSON com senha (ADMIN_PASSWORD).
       if (request.method === 'GET' && url.pathname === '/admin') {
-        return new Response(ADMIN_HTML, {
+        // A página usa script inline; com CSP sem nonce o navegador bloqueia
+        // o painel inteiro (login/botões não funcionam). Nonce por resposta.
+        const nonce = crypto.randomUUID().replace(/-/g, '');
+        return new Response(ADMIN_HTML.replace(/__CSP_NONCE__/g, nonce), {
           headers: {
             'content-type': 'text/html; charset=utf-8',
             'cache-control': 'no-store',
-            'content-security-policy': "default-src 'self'",
+            'content-security-policy': `default-src 'self'; script-src 'nonce-${nonce}'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'`,
             'x-content-type-options': 'nosniff',
             'x-frame-options': 'DENY',
             'referrer-policy': 'no-referrer',
@@ -909,7 +915,8 @@ export default {
       // Broadcast do dono: novidade de update p/ todos os compradores.
       // POST {"tag":"v1.5.0","subject":"...","message":"..."} + x-admin-key.
       // Tag idempotente: repetir só envia a quem faltou (anti-duplo-CI).
-      // Teto 300/call = cota diária do Brevo grátis.
+      // Lote de 300/call = cota diária do Brevo grátis; repetir a tag
+      // continua pelos compradores ainda não enviados.
       if (request.method === 'POST' && url.pathname === '/api/admin/broadcast') {
         if (!env.ADMIN_PASSWORD) {
           console.error('ADMIN_PASSWORD ausente');
@@ -936,10 +943,18 @@ export default {
         await env.DB.prepare(
           'INSERT OR IGNORE INTO broadcasts (tag, subject, created_at) VALUES (?, ?, ?)',
         ).bind(tag, subject, now).run();
+        // Exclui quem já recebeu esta tag: se houver mais de 300 compradores,
+        // repetir a chamada continua do lote seguinte em vez de reler os 300
+        // primeiros (já enviados) para sempre.
         const buyers = await env.DB.prepare(
           `SELECT DISTINCT lower(email) AS email FROM checkouts
-           WHERE status = 'paid' AND email LIKE '%@%' LIMIT 300`,
-        ).all();
+           WHERE status = 'paid' AND email LIKE '%@%'
+           AND NOT EXISTS (
+             SELECT 1 FROM broadcast_sends bs
+             WHERE bs.tag = ? AND bs.email = lower(checkouts.email)
+           )
+           LIMIT 300`,
+        ).bind(tag).all();
         let sent = 0, failed = 0;
         for (const row of buyers.results || []) {
           const to = String(row.email || '').trim().toLowerCase();

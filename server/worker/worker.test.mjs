@@ -151,6 +151,20 @@ describe('rotas de entrada', () => {
     expect(res.status).toBe(404);
   });
 
+  it('/admin libera o script inline por nonce (CSP não bloqueia o painel)', async () => {
+    const res = await call('/admin');
+    expect(res.status).toBe(200);
+    const csp = res.headers.get('content-security-policy') || '';
+    const nonce = csp.match(/script-src 'nonce-([0-9a-f]+)'/)?.[1];
+    expect(nonce).toBeTruthy();
+    const html = await res.text();
+    expect(html).toContain(`<script nonce="${nonce}">`);
+    expect(html).not.toContain('__CSP_NONCE__');
+    expect(html).not.toMatch(/\sonclick=/i);
+    const res2 = await call('/admin');
+    expect(res2.headers.get('content-security-policy')).not.toBe(csp);
+  });
+
   it('POST /api/checkout valida entrada antes de chamar MP ou D1', async () => {
     const post = (body, raw) =>
       call('/api/checkout', {
@@ -184,6 +198,123 @@ describe('rotas de entrada', () => {
     });
     expect(res.status).toBe(400);
     expect((await res.json()).error).toBe('contact-too-long');
+  });
+
+  it('checkout não cobra de novo quando um anual vigente existe por trás de um semanal vencido', async () => {
+    const anual = purchase({ days: 365, paidDaysAgo: 200, key: 'LF1-ANUAL-ANUAL' });
+    const semanalVencido = purchase({ days: 7, paidDaysAgo: 8, key: 'LF1-SEMANAL-SEM' });
+    const log = [];
+    const env = recoverEnv([semanalVencido, anual], log, {
+      BREVO_API_KEY: 'brevo-test',
+      SMTP_FROM: 'no-reply@linkfetcher.app',
+    });
+    let mpCalled = false;
+    const sent = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes('api.brevo.com')) {
+        sent.push(JSON.parse(init.body));
+        return new Response(JSON.stringify({ messageId: '1' }), { status: 200 });
+      }
+      if (String(url).includes('mercadopago')) {
+        mpCalled = true;
+        throw new Error('não deveria criar Pix');
+      }
+      return realFetch(url, init);
+    };
+    try {
+      const res = await call('/api/checkout', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: 'comprador@ex.com', contact: 'comprador@ex.com', plan: 'mensal' }),
+      }, env);
+      expect(res.status).toBe(409);
+      expect((await res.json()).error).toBe('already-paid');
+      expect(mpCalled).toBe(false);
+      expect(sent).toHaveLength(1);
+      expect(sent[0].textContent).toContain('LF1-ANUAL-ANUAL');
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it('checkout descreve no Pix o plano escolhido, não sempre mensal', async () => {
+    let mpBody = null;
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes('mercadopago')) {
+        mpBody = JSON.parse(init.body);
+        return new Response(JSON.stringify({
+          id: 'mp-1',
+          point_of_interaction: { transaction_data: { qr_code: 'pix', qr_code_base64: 'img' } },
+        }), { status: 201, headers: { 'content-type': 'application/json' } });
+      }
+      return realFetch(url, init);
+    };
+    try {
+      const res = await call('/api/checkout', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: 'comprador@ex.com', contact: 'comprador@ex.com', plan: 'anual' }),
+      }, { MP_ACCESS_TOKEN: 'mp-test', DB: fakeD1([], []) });
+      expect(res.status).toBe(201);
+      expect(mpBody.description).toBe('LinkFetcher PRO 1 ano');
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it('broadcast busca o próximo lote de quem ainda não recebeu a tag', async () => {
+    const env = {
+      ADMIN_PASSWORD: 'admin-secret',
+      BREVO_API_KEY: 'brevo-key',
+      SMTP_FROM: 'from@example.com',
+      DB: {
+        prepare(sql) {
+          const q = sql.replace(/\s+/g, ' ').trim();
+          const stmt = {
+            bind(...args) {
+              return {
+                ...stmt,
+                first: async () => (q.includes('SELECT 1 AS x FROM broadcast_sends') ? null : null),
+                all: async () => {
+                  if (q.includes('FROM checkouts') && q.includes('NOT EXISTS')) {
+                    return { results: [{ email: 'novo@example.com' }] };
+                  }
+                  return { results: [] };
+                },
+                run: async () => ({}),
+              };
+            },
+            first: async () => null,
+            all: async () => ({ results: [] }),
+            run: async () => ({}),
+          };
+          return stmt;
+        },
+      },
+    };
+    const sentTo = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes('api.brevo.com')) {
+        sentTo.push(JSON.parse(init.body).to[0].email);
+        return new Response('{}', { status: 201 });
+      }
+      return realFetch(url, init);
+    };
+    try {
+      const res = await call('/api/admin/broadcast', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-admin-key': 'admin-secret' },
+        body: JSON.stringify({ tag: 'v9.9.9', subject: 'Novo', message: 'Teste' }),
+      }, env);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ status: 'done', sent: 1, failed: 0 });
+      expect(sentTo).toEqual(['novo@example.com']);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
   });
 });
 
