@@ -170,6 +170,11 @@ export function isLicenseActive(rec: { expiresAt: number } | null | undefined): 
 // UI pode confiar em isLicenseActive; AÇÃO privilegiada exige esta.
 let genuineAt = 0;
 let genuineOk = false;
+let genuineSig = '';
+
+function licenseSignature(rec: { key: string; name: string; expiresAt: number }): string {
+  return `${rec.key}\n${rec.name}\n${rec.expiresAt}`;
+}
 
 /** true = chave guardada tem assinatura válida E expiração/nome íntegros. */
 export async function isLicenseGenuine(): Promise<boolean> {
@@ -179,7 +184,10 @@ export async function isLicenseGenuine(): Promise<boolean> {
     return false;
   }
   const now = Date.now();
-  if (genuineOk && now - genuineAt < 60_000) return true;
+  const sig = licenseSignature(rec);
+  // Cache só vale para ESTE registro: trocar a licença salva (inclusive uma
+  // forjada no localStorage) dentro dos 60s força nova verificação.
+  if (genuineOk && genuineSig === sig && now - genuineAt < 60_000) return true;
   const chk = await verifyLicenseKey(rec.key);
   const same =
     chk.valid &&
@@ -187,10 +195,12 @@ export async function isLicenseGenuine(): Promise<boolean> {
     (chk.name ?? '') === rec.name;
   if (!same) {
     genuineOk = false;
+    genuineSig = '';
     clearLicense();
     return false;
   }
   genuineOk = true;
+  genuineSig = sig;
   genuineAt = now;
   return true;
 }

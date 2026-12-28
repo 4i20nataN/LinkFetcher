@@ -188,7 +188,6 @@ export function LicenseModal({ onClose }: { onClose: () => void }) {
       const co = await createAutoCheckout(buyer, buyer, plan.id, captchaToken);
       setCaptchaToken('');
       setCheckout(co);
-      setCheckout(co);
       saveLastCheckout(buyer, co);
       setResumed(null);
       setQr(await qrFromCheckout(co));

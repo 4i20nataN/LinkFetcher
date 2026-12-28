@@ -1,9 +1,10 @@
 // Round-trip do licenciamento PRO com par gerado em tempo de teste.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   buildLicensePayload, encodeLicenseKey, base32Decode, keyBelongsToContact,
-  verifyLicenseKey, LICENSE_KEY_PREFIX,
+  verifyLicenseKey, isLicenseGenuine, LICENSE_KEY_PREFIX,
 } from './license';
+import { saveLicense, getLicense } from './licenseStore';
 
 async function freshPair() {
   const pair = await crypto.subtle.generateKey(
@@ -85,5 +86,70 @@ describe('license PRO', () => {
     expect(keyBelongsToContact(chk.name, 'DONO@email.com')).toBe(true);
     expect(keyBelongsToContact(chk.name, 'outro@email.com')).toBe(false);
     expect(keyBelongsToContact(chk.name, '')).toBe(false);
+  });
+
+  it('licença forjada no armazenamento é recusada e limpa', async () => {
+    const map = new Map<string, string>();
+    (globalThis as unknown as { localStorage: Storage }).localStorage = {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => { map.set(k, v); },
+      removeItem: (k: string) => { map.delete(k); },
+      clear: () => map.clear(),
+      key: () => null,
+      length: 0,
+    };
+    saveLicense({
+      key: 'LF1-AAAA-AAAA',
+      name: 'Forjado',
+      plan: 'PRO',
+      expiresAt: 0,
+      activatedAt: new Date().toISOString(),
+      contact: '',
+    });
+    expect(await isLicenseGenuine()).toBe(false);
+    expect(getLicense()).toBeNull();
+  });
+
+  it('não reaproveita a verificação em cache para uma chave diferente salva em menos de 60s', async () => {
+    const map = new Map<string, string>();
+    (globalThis as unknown as { localStorage: Storage }).localStorage = {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => { map.set(k, v); },
+      removeItem: (k: string) => { map.delete(k); },
+      clear: () => map.clear(),
+      key: () => null,
+      length: 0,
+    };
+    const { pair } = await freshPair();
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    const keyA = await mint(pair, 'Cliente A', exp);
+    const keyB = await mint(pair, 'Cliente B', exp);
+    saveLicense({
+      key: keyA,
+      name: 'Cliente A',
+      plan: 'PRO',
+      expiresAt: exp,
+      activatedAt: new Date().toISOString(),
+      contact: '',
+    });
+    const spy = vi.spyOn(crypto.subtle, 'verify')
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false);
+    try {
+      expect(await isLicenseGenuine()).toBe(true);
+      saveLicense({
+        key: keyB,
+        name: 'Cliente B',
+        plan: 'PRO',
+        expiresAt: exp,
+        activatedAt: new Date().toISOString(),
+        contact: '',
+      });
+      expect(await isLicenseGenuine()).toBe(false);
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(getLicense()).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
