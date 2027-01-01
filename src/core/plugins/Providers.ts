@@ -1,0 +1,371 @@
+import type { MediaInfo, PlatformId, MediaFormat, PlaylistInfo, PlaylistItem } from '../../types';
+import type { MediaProvider } from './MediaProvider';
+import { probePlaylistWithAdapter } from '../ytdlp/YtDlpAdapter';
+import { probeWithYtdlp, buildMediaInfoFromProbe } from './probeShared';
+import { pickEntryThumbnail } from '../ytdlp/playlistUtils';
+import { PLATFORM_REGISTRY } from './platformConfigs';
+import { YtDlpProvider } from './YtDlpProvider';
+
+const rand = (min: number, max: number) => Math.floor(Math.random() * (max - min + 1)) + min;
+
+// Provider de arquivo direto (imagem/áudio/vídeo por extensão ou host).
+export class DirectFileProvider implements MediaProvider {
+  id: PlatformId = 'generic';
+  name = 'Arquivo Direto';
+  domains = [
+    /[./](webp|png|jpg|jpeg|gif|bmp|svg|mp3|wav|ogg|m4a|mp4|webm|mov|mkv|aac|flac)([?#/]|$)/i,
+    /susercontent\.com/i,
+    /unsplash\.com/i,
+    /image/i,
+    /^data:image/i
+  ];
+
+  canHandle(url: string): boolean {
+    if (url.startsWith('data:')) return true;
+    const hasExtension = /[./](webp|png|jpg|jpeg|gif|bmp|svg|mp3|wav|ogg|m4a|mp4|webm|mov|mkv|aac|flac)([?#/]|$)/i.test(url);
+    const isImageHost = url.includes('down-br.img.susercontent.com') ||
+                        url.includes('images.unsplash.com') ||
+                        url.includes('picsum.photos') ||
+                        url.includes('image') ||
+                        url.includes('photo');
+    return hasExtension || isImageHost;
+  }
+
+  async analyze(url: string): Promise<MediaInfo> {
+    let filename = 'arquivo_midia';
+    try {
+      if (url.startsWith('data:')) {
+        const mimeMatch = url.match(/^data:([^;]+);/);
+        const mime = mimeMatch ? mimeMatch[1] : 'image/png';
+        const ext = mime.split('/')[1] || 'png';
+        filename = `imagem_base64.${ext}`;
+      } else {
+        const parsed = new URL(url);
+        const pathname = parsed.pathname;
+        const lastSegment = pathname.substring(pathname.lastIndexOf('/') + 1);
+        if (lastSegment && lastSegment.includes('.')) {
+          filename = decodeURIComponent(lastSegment.split('?')[0]);
+        } else {
+          filename = parsed.hostname;
+        }
+      }
+    } catch (_) {}
+
+    const title = `Download: ${filename}`;
+
+    let type: 'image' | 'audio' | 'video' = 'image';
+    let duration = 'Imagem';
+    let resolution = 'Auto-detectada';
+    let formats: MediaFormat[] = [];
+    let codec = 'N/A';
+    let thumbnailUrl = url;
+
+    const isAudio = /[./](mp3|wav|ogg|m4a|aac|flac)([?#/]|$)/i.test(url);
+    const isVideo = /[./](mp4|webm|mov|mkv)([?#/]|$)/i.test(url);
+    const isImage = !isAudio && !isVideo || url.startsWith('data:image/');
+
+    if (isImage) {
+      type = 'image';
+      duration = 'Imagem';
+      resolution = 'Auto-detectada';
+      codec = 'PNG / JPEG / WebP';
+      thumbnailUrl = url;
+
+      formats = [
+        { id: 'dir_img_orig', ext: 'png', quality: 'Formato PNG', sizeEst: 'N/A', sizeBytes: 0, codec: 'png', type: 'image' },
+        { id: 'dir_img_webp', ext: 'webp', quality: 'Formato WebP', sizeEst: 'N/A', sizeBytes: 0, codec: 'webp', type: 'image' },
+        { id: 'dir_img_jpg', ext: 'jpg', quality: 'Formato JPEG', sizeEst: 'N/A', sizeBytes: 0, codec: 'jpeg', type: 'image' },
+      ];
+
+      try {
+        await new Promise((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            resolution = `${img.naturalWidth}\u00d7${img.naturalHeight}`;
+            resolve(null);
+          };
+          img.onerror = () => {
+            resolution = '1200\u00d7800';
+            resolve(null);
+          };
+          img.src = url;
+        });
+      } catch (e) {
+        resolution = '1200\u00d7800';
+      }
+    } else if (isAudio) {
+      type = 'audio';
+      duration = '03:45';
+      resolution = 'Áudio';
+      codec = 'MP3 / WAV';
+      thumbnailUrl = 'https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=600&auto=format&fit=crop&q=60';
+
+      formats = [
+        { id: 'dir_aud_mp3', ext: 'mp3', quality: 'Qualidade MP3 (320kbps)', sizeEst: 'N/A', sizeBytes: 0, codec: 'mp3', type: 'audio' },
+        { id: 'dir_aud_wav', ext: 'wav', quality: 'Qualidade Original (WAV)', sizeEst: 'N/A', sizeBytes: 0, codec: 'pcm', type: 'audio' },
+      ];
+
+      try {
+        await new Promise((resolve) => {
+          const audio = new Audio(url);
+          audio.onloadedmetadata = () => {
+            const minutes = Math.floor(audio.duration / 60);
+            const seconds = Math.floor(audio.duration % 60);
+            duration = `${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
+            resolve(null);
+          };
+          audio.onerror = () => {
+            resolve(null);
+          };
+        });
+      } catch (e) {}
+    } else if (isVideo) {
+      type = 'video';
+      duration = '02:30';
+      resolution = '1920x1080';
+      codec = 'H.264 / AAC';
+      thumbnailUrl = 'https://images.unsplash.com/photo-1492691527719-9d1e07e534b4?w=600&auto=format&fit=crop&q=60';
+
+      formats = [
+        { id: 'dir_vid_mp4', ext: 'mp4', quality: 'HD Original (MP4)', sizeEst: 'N/A', sizeBytes: 0, codec: 'h264 / aac', type: 'video' },
+        { id: 'dir_vid_webm', ext: 'webm', quality: 'HD Compresso (WebM)', sizeEst: 'N/A', sizeBytes: 0, codec: 'vp9', type: 'video' },
+        { id: 'dir_vid_mp3', ext: 'mp3', quality: 'Apenas Áudio (MP3)', sizeEst: 'N/A', sizeBytes: 0, codec: 'mp3', type: 'audio' },
+      ];
+
+      try {
+        await new Promise((resolve) => {
+          const video = document.createElement('video');
+          video.src = url;
+          video.preload = 'metadata';
+          video.onloadedmetadata = () => {
+            const minutes = Math.floor(video.duration / 60);
+            const seconds = Math.floor(video.duration % 60);
+            duration = `${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
+            if (video.videoWidth && video.videoHeight) {
+              resolution = `${video.videoWidth}x${video.videoHeight}`;
+            }
+            resolve(null);
+          };
+          video.onerror = () => {
+            resolve(null);
+          };
+        });
+      } catch (e) {}
+    }
+
+    let host = 'Arquivo Direto';
+    try {
+      const parsed = new URL(url);
+      host = parsed.hostname.replace('www.', '');
+    } catch (_) {}
+
+    return {
+      id: 'dir_' + rand(10000, 99999),
+      title,
+      author: host,
+      channel: host,
+      duration,
+      durationSeconds: 0,
+      resolution,
+      sizeEst: formats[0]?.sizeEst || 'N/A',
+      formats,
+      codec,
+      type,
+      publishDate: 'Não especificado',
+      views: undefined,
+      platform: 'generic',
+      originalUrl: url,
+      thumbnailUrl,
+      status: 'success'
+    };
+  }
+}
+
+// Fallback: tenta yt-dlp e gera item genérico se falhar.
+export class GenericProvider implements MediaProvider {
+  id: PlatformId = 'generic';
+  name = 'Link Web Genérico';
+  domains = [/.*/];
+
+  canHandle(_url: string): boolean {
+    return true;
+  }
+
+  async analyze(url: string): Promise<MediaInfo> {
+    const isImage = /[./](webp|png|jpg|jpeg|gif|bmp|svg|avif|tiff)([?#/]|$)/i.test(url)
+      || url.toLowerCase().includes('image') || url.toLowerCase().includes('photo')
+      || url.toLowerCase().includes('pic') || url.startsWith('data:image/');
+
+    // yt-dlp não lida com imagem direta: pula o probe.
+    if (!isImage) {
+      try {
+        const metadata = await probeWithYtdlp(url);
+        return buildMediaInfoFromProbe(metadata, url, 'generic');
+      } catch {}
+    }
+
+    const domains = ['youtube', 'tiktok', 'instagram', 'facebook', 'x', 'reddit', 'soundcloud', 'spotify', 'twitch', 'pinterest', 'threads', 'vimeo'];
+    let matchedId: PlatformId = 'generic';
+    for (const dom of domains) {
+      if (url.toLowerCase().includes(dom)) {
+        matchedId = dom as PlatformId;
+        break;
+      }
+    }
+
+    const isAudio = !isImage && /[./](mp3|wav|ogg|m4a|aac|flac)([?#/]|$)/i.test(url) || url.toLowerCase().includes('audio') || url.toLowerCase().includes('sound');
+    const isVideo = !isImage && !isAudio && /[./](mp4|webm|mov|mkv)([?#/]|$)/i.test(url) || url.toLowerCase().includes('video') || url.toLowerCase().includes('movie') || url.toLowerCase().includes('clip');
+
+    let type: 'image' | 'audio' | 'video' = 'video';
+    let duration = '02:30';
+    let resolution = '1920x1080';
+    let codec = 'H.264 / AAC';
+    let thumbnailUrl = 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=600&auto=format&fit=crop&q=60';
+    let formats: MediaFormat[] = [];
+
+    if (isImage) {
+      type = 'image';
+      duration = 'Imagem';
+      resolution = 'Detectando...';
+      codec = 'Imagem';
+      thumbnailUrl = url.startsWith('data:') ? url : '';
+
+      try {
+        await new Promise<void>((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            resolution = `${img.naturalWidth}\u00d7${img.naturalHeight}`;
+            if (!thumbnailUrl) thumbnailUrl = url;
+            resolve();
+          };
+          img.onerror = () => {
+            resolution = 'Resolução desconhecida';
+            if (!thumbnailUrl) thumbnailUrl = url;
+            resolve();
+          };
+          img.src = url;
+        });
+      } catch {
+        resolution = 'Resolução desconhecida';
+        thumbnailUrl = url;
+      }
+
+      formats = [
+        { id: 'gen_i_png', ext: 'png', quality: 'Formato PNG', sizeEst: 'N/A', sizeBytes: 0, codec: 'png', type: 'image' },
+        { id: 'gen_i_webp', ext: 'webp', quality: 'Formato WebP', sizeEst: 'N/A', sizeBytes: 0, codec: 'webp', type: 'image' },
+        { id: 'gen_i_jpg', ext: 'jpg', quality: 'Formato JPEG', sizeEst: 'N/A', sizeBytes: 0, codec: 'jpeg', type: 'image' }
+      ];
+    } else if (isAudio) {
+      type = 'audio';
+      duration = '03:45';
+      resolution = 'Áudio';
+      codec = 'MP3 / WAV';
+      thumbnailUrl = 'https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=600&auto=format&fit=crop&q=60';
+      formats = [
+        { id: 'gen_a_mp3', ext: 'mp3', quality: 'Qualidade MP3 (320kbps)', sizeEst: 'N/A', sizeBytes: 0, codec: 'mp3', type: 'audio' },
+        { id: 'gen_a_wav', ext: 'wav', quality: 'Qualidade Original (WAV)', sizeEst: 'N/A', sizeBytes: 0, codec: 'pcm', type: 'audio' }
+      ];
+    } else {
+      type = 'video';
+      duration = '02:30';
+      resolution = '1920x1080';
+      codec = 'H.264 / AAC';
+      thumbnailUrl = 'https://images.unsplash.com/photo-1492691527719-9d1e07e534b4?w=600&auto=format&fit=crop&q=60';
+      formats = [
+        { id: 'gen_v_hd', ext: 'mp4', quality: 'HD Original', sizeEst: 'N/A', sizeBytes: 0, codec: 'h264 / aac', type: 'video' },
+        { id: 'gen_a_mp3', ext: 'mp3', quality: 'Áudio MP3 (320kbps)', sizeEst: 'N/A', sizeBytes: 0, codec: 'mp3', type: 'audio' }
+      ];
+    }
+
+    let host = 'Servidor Web';
+    try {
+      if (url.startsWith('data:')) {
+        host = 'Data URI';
+      } else {
+        const parsed = new URL(url);
+        host = parsed.hostname.replace('www.', '');
+      }
+    } catch (_) {}
+
+    return {
+      id: 'gen_' + rand(10000, 99999),
+      title: `Conteúdo extraído automaticamente de ${host}`,
+      author: host,
+      channel: host,
+      duration,
+      durationSeconds: 0,
+      resolution,
+      sizeEst: formats[0]?.sizeEst || 'N/A',
+      formats,
+      codec,
+      type,
+      publishDate: 'Não especificado',
+      views: undefined,
+      platform: matchedId,
+      originalUrl: url,
+      thumbnailUrl,
+      status: 'success'
+    };
+  }
+}
+
+export class ProviderRegistry {
+  private static providers: MediaProvider[] = [
+    new DirectFileProvider(),
+    new YtDlpProvider(),
+  ];
+
+  private static fallback = new GenericProvider();
+
+  static getProviderForUrl(url: string): MediaProvider {
+    for (const p of this.providers) {
+      if (p.canHandle(url)) {
+        return p;
+      }
+    }
+    return this.fallback;
+  }
+
+  /** Metadados de exibição (nome/ícone/cor): fonte única é o PLATFORM_REGISTRY. */
+  static getPlatformConfig(id: PlatformId) {
+    const found = PLATFORM_REGISTRY.find((p) => p.id === id)
+      ?? PLATFORM_REGISTRY.find((p) => p.id === 'generic')!;
+    return { name: found.name, icon: found.icon, color: found.color, domains: [...found.domains] };
+  }
+}
+
+/** Sonda a playlist e devolve o preview estruturado. */
+export async function probePlaylistFull(
+  url: string,
+  options?: { proxy?: string }
+): Promise<PlaylistInfo> {
+  const result = await probePlaylistWithAdapter({ url, ...options });
+
+  const provider = ProviderRegistry.getProviderForUrl(url);
+  const platform = (provider as any).platform as PlatformId || 'generic';
+
+  const entries: Record<string, unknown>[] = result.entries || [];
+  const items: PlaylistItem[] = entries.map((entry, idx) => ({
+    id: (entry.id as string) || `pl_${idx}`,
+    title: (entry.title as string) || `Item ${idx + 1}`,
+    url: (entry.url as string) || (entry.webpage_url as string) || url,
+    thumbnailUrl: pickEntryThumbnail(entry),
+    duration: (entry.duration as number) || undefined,
+    index: (entry.playlist_index as number) || idx + 1,
+    uploader: ((entry.uploader as string) || (entry.channel as string)) || undefined,
+    views: (entry.view_count as number) ?? undefined,
+  }));
+
+  return {
+    id: `playlist_${Date.now()}`,
+    title: result.title || 'Playlist',
+    description: undefined,
+    thumbnailUrl: items[0]?.thumbnailUrl || '',
+    itemCount: result.playlist_count || items.length,
+    totalDuration: items.reduce((sum, item) => sum + (item.duration || 0), 0) || undefined,
+    platform,
+    url,
+    items,
+    channel: items[0]?.uploader,
+  };
+}

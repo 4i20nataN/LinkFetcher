@@ -1,0 +1,55 @@
+[package]
+name = "linkfetcher"
+version = "1.5.6"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2.11", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "process", "signal", "fs", "io-util", "io-std", "sync", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "stream"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+tar = "0.4"
+# xz2 (já vinha via zip): decode xz em C + API de stream, que permite
+# extrair direto sem o .tar temporário de ~500 MB.
+xz2 = "0.1"
+sha2 = "0.10"
+# base64: transporte de bytes da capa via IPC (JSON não tem binário).
+base64 = "0.22"
+hex = "0.4"
+# mimalloc: allocator com menor fragmentação que o malloc padrão — reduz o
+# RSS/PSS residente sem tocar em nenhuma API ou comportamento.
+mimalloc = "0.1"
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+tauri-plugin-process = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-autostart = "=2.3.0"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-updater = "2"
+
+[lib]
+name = "linkfetcher_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+# Produto final: binário menor e decode xz mais rápido no instalado.
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+
+# Dev: otimiza só o gargalo do setup (decode xz single-thread) sem
+# prejudicar o tempo de compilação/incrementalidade do resto.
+[profile.dev.package.lzma-sys]
+opt-level = 2
