@@ -9,7 +9,7 @@ import { useApp } from '../../context/AppContext';
 import { useTranslation } from '../../core/i18n';
 import { appVersion } from '../../core/version';
 import { formatBytes } from '../downloads/manager/downloadFormat';
-import { isAndroid } from '../../core/ytdlp/YtDlpAdapter';
+import { isAndroid } from '../../core/platform';
 import { checkAndroidUpdate, invokeUpdateDownload, waitUpdateComplete, type AndroidUpdateAvailable } from './AndroidUpdater';
 
 type UpdateStage = 'idle' | 'checking' | 'available' | 'downloading' | 'ready' | 'error' | 'dismissed';

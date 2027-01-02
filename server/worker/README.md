@@ -85,6 +85,22 @@ p/ trocar preços sem redeploy — exige chave `mensal` válida).
 Confira com `wrangler secret list`. Precedência de preço:
 `PLANS_JSON` > linha do checkout > `[vars]`.
 
+## Confirmação e entrega da licença
+
+O webhook e o app podem confirmar a mesma venda ao mesmo tempo. O primeiro
+registro de pagamento no D1 fixa a chave. As demais chamadas usam essa mesma
+chave para a resposta, o registro de aparelhos e a entrega por e-mail.
+
+Enquanto a compra está pendente, `last_check` guarda o instante da consulta ao
+Mercado Pago. Depois da confirmação, a mesma coluna reserva o envio automático
+por 60 segundos. Uma falha de envio libera a reserva para a próxima consulta
+ou webhook. Se a execução parar, outra chamada pode retomar o envio após o
+prazo. O reenvio solicitado pelo comprador continua disponível.
+
+A reserva evita envios automáticos simultâneos. Se o Brevo aceitar a mensagem
+e a confirmação se perder antes da gravação no D1, uma nova tentativa poderá
+entregar a mesma chave outra vez. A mudança não exige migração.
+
 ## Rotas (além do checkout/poll/webhook)
 
 - `GET /api/recover?contact=` — reenvia a chave por e-mail (nunca no corpo;

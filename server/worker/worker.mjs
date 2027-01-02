@@ -158,6 +158,14 @@ export function pickRecoverable(rows, nowMs = Date.now()) {
 const hits = new Map();
 function rateOk(ip) {
   const now = Date.now();
+  // Poda entradas vencidas para evitar crescimento ilimitado em isolates longevos.
+  if (hits.size > 500) {
+    for (const [k, ts] of hits) {
+      const fresh = ts.filter((t) => now - t < 60_000);
+      if (fresh.length === 0) hits.delete(k);
+      else hits.set(k, fresh);
+    }
+  }
   const arr = (hits.get(ip) || []).filter((t) => now - t < 60_000);
   arr.push(now);
   hits.set(ip, arr);
@@ -294,7 +302,7 @@ function b64encodeUtf8(s) {
   return btoa(bin);
 }
 
-async function sendEmail(env, { to, subject, text, html, attachments }) {
+async function sendEmail(env, { to, subject, text, html, attachments, signal }) {
   if (!env.BREVO_API_KEY || !env.SMTP_FROM) {
     console.error('email NOT configured (BREVO_API_KEY/SMTP_FROM ausentes)');
     return { sent: false, reason: 'email-not-configured' };
@@ -320,6 +328,7 @@ async function sendEmail(env, { to, subject, text, html, attachments }) {
     const res = await fetch('https://api.brevo.com/v3/smtp/email', {
       method: 'POST',
       headers: { 'api-key': env.BREVO_API_KEY, 'content-type': 'application/json' },
+      signal,
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
@@ -453,7 +462,7 @@ ${support || 'E-mail automático da sua compra.'}
 </body></html>`;
 }
 
-async function sendKeyEmail(env, { to, key, days, plan }) {
+async function sendKeyEmail(env, { to, key, days, plan, signal }) {
   const label = plan || 'PRO';
   const replyable = canReply(env);
   const text = [
@@ -498,6 +507,7 @@ async function sendKeyEmail(env, { to, key, days, plan }) {
   return sendEmail(env, {
     to,
     subject: 'Sua chave LinkFetcher PRO',
+    signal,
     text,
     html,
     attachments: [{ name: 'linkfetcher-chave-pro.txt', base64: b64encodeUtf8(keyFile) }],
@@ -513,16 +523,11 @@ async function findByMpId(env, mpId) {
   return env.DB.prepare('SELECT * FROM checkouts WHERE mp_id = ?').bind(String(mpId)).first();
 }
 
-async function saveCheckout(env, c) {
+async function insertCheckout(env, c) {
   await env.DB.prepare(
     `INSERT INTO checkouts
      (checkout_id, mp_id, email, contact, plan, price, days, status, license_key, created_at, updated_at, last_check, paid_at, email_sent)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(checkout_id) DO UPDATE SET
-       status=CASE WHEN checkouts.status = 'paid' THEN 'paid' ELSE excluded.status END,
-       license_key=COALESCE(checkouts.license_key, excluded.license_key),
-       updated_at=excluded.updated_at, last_check=excluded.last_check,
-       paid_at=COALESCE(checkouts.paid_at, excluded.paid_at), email_sent=excluded.email_sent`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   )
     .bind(
       c.checkout_id,
@@ -543,9 +548,8 @@ async function saveCheckout(env, c) {
     .run();
 }
 
-// Transição pending→paid (webhook ou poll); idempotente. Igual a server/settle.mjs.
-async function settleCheckout(env, c) {
-  if (c.status === 'paid' && c.license_key) return c;
+// Avalia a resposta do MP. A chave candidata ainda é privada desta chamada.
+async function evaluatePayment(env, c) {
   const pay = await getPayment(env, c.mp_id);
   if (!pay || pay.status !== 'approved') {
     c.status = pay?.status === 'rejected' || pay?.status === 'cancelled' ? pay.status : 'pending';
@@ -559,8 +563,8 @@ async function settleCheckout(env, c) {
     c.updated_at = new Date().toISOString();
     return c;
   }
-  // Amarração pagamento↔checkout: o pagamento tem que citar este checkout.
-  if (pay.external_reference && pay.external_reference !== `lf-${c.checkout_id}`) {
+  // Amarração pagamento↔checkout: exige que o pagamento cite exatamente este checkout.
+  if (pay.external_reference !== `lf-${c.checkout_id}`) {
     c.status = 'amount_mismatch';
     c.updated_at = new Date().toISOString();
     return c;
@@ -570,11 +574,61 @@ async function settleCheckout(env, c) {
   c.status = 'paid';
   c.paid_at = new Date().toISOString();
   c.updated_at = c.paid_at;
-  if (/@/.test(c.email || '')) {
-    const r = await sendKeyEmail(env, { to: c.email, key: c.license_key, days, plan: planLabelOf(env, c) });
-    c.email_sent = r.sent ? 1 : 0;
-  }
   return c;
+}
+
+// O UPDATE condicional escolhe a primeira chave gravada. Nem uma consulta
+// antiga ainda pendente nem outra confirmação podem substituir uma venda.
+// Só a linha devolvida pelo banco é usada para e-mail, aparelhos e resposta.
+async function settleCheckout(env, c) {
+  if (c.status === 'paid' && c.license_key) return c;
+  await evaluatePayment(env, c);
+  const saved = await env.DB.prepare(
+    `UPDATE checkouts SET status = ?, license_key = ?, paid_at = ?, updated_at = ?, last_check = ?
+     WHERE checkout_id = ? AND (status <> 'paid' OR license_key IS NULL)
+     RETURNING *`,
+  ).bind(c.status, c.license_key, c.paid_at, c.updated_at,
+    c.status === 'paid' ? 0 : Date.now(), c.checkout_id).first();
+  const canonical = saved || await getCheckout(env, c.checkout_id);
+  if (!canonical) throw new Error('checkout inexistente');
+  return canonical;
+}
+
+// Em compras pagas não há nova consulta ao MP. last_check passa a marcar
+// a tentativa de entrega. Uma execução interrompida libera a vez após 60 s.
+const DELIVERY_LEASE_MS = 60_000;
+async function deliverKey(env, c, manual = false) {
+  if (c.status !== 'paid' || !c.license_key || !/@/.test(c.email || '')) return false;
+  const now = Date.now();
+  if (!manual) {
+    if (c.email_sent) return true;
+    const claim = await env.DB.prepare(
+      `UPDATE checkouts SET last_check = ?
+       WHERE checkout_id = ? AND status = 'paid' AND license_key = ?
+         AND email_sent = 0 AND last_check <= ?
+       RETURNING checkout_id`,
+    ).bind(now, c.checkout_id, c.license_key, now - DELIVERY_LEASE_MS).first();
+    if (!claim) {
+      const latest = await getCheckout(env, c.checkout_id);
+      return latest?.email_sent === 1;
+    }
+  }
+  const { sent } = await sendKeyEmail(env, {
+    to: c.email, key: c.license_key, days: daysOf(env, c), plan: planLabelOf(env, c),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (sent) {
+    // Um reenvio manual malsucedido nunca desfaz uma entrega confirmada.
+    await env.DB.prepare(
+      'UPDATE checkouts SET email_sent = 1, updated_at = ? WHERE checkout_id = ? AND license_key = ?',
+    ).bind(new Date().toISOString(), c.checkout_id, c.license_key).run();
+  } else if (!manual) {
+    // Libera só a própria reserva. Uma resposta atrasada não afeta outra.
+    await env.DB.prepare(
+      'UPDATE checkouts SET last_check = 0 WHERE checkout_id = ? AND email_sent = 0 AND last_check = ?',
+    ).bind(c.checkout_id, now).run();
+  }
+  return sent;
 }
 
 function timingSafeEq(a, b) {
@@ -705,12 +759,7 @@ export default {
         const prev = pickRecoverable(prevRows.results || [], Date.now());
         if (prev) {
           const validUntil = Date.parse(prev.paid_at || prev.created_at) + Number(prev.days || 30) * 86400_000;
-          if (/@/.test(prev.email || '')) {
-            const r = await sendKeyEmail(env, { to: prev.email, key: prev.license_key, days: daysOf(env, prev), plan: planLabelOf(env, prev) });
-            prev.email_sent = r.sent ? 1 : 0;
-            prev.updated_at = new Date().toISOString();
-            await saveCheckout(env, prev);
-          }
+          await deliverKey(env, prev, true);
           return json({ error: 'already-paid', validUntil: new Date(validUntil).toISOString() }, 409);
         }
         const checkoutId = crypto.randomUUID();
@@ -739,7 +788,7 @@ export default {
           return json({ error: 'mp-failed' }, 502);
         }
         const now = new Date().toISOString();
-        await saveCheckout(env, {
+        await insertCheckout(env, {
           checkout_id: checkoutId,
           mp_id: String(mp.id),
           email,
@@ -774,24 +823,16 @@ export default {
       const keyMatch = url.pathname.match(/^\/api\/key\/([A-Za-z0-9-]+)$/);
       if (request.method === 'GET' && keyMatch) {
         if (!rateOk(ip)) return json({ error: 'rate-limited' }, 429);
-        const c = await getCheckout(env, keyMatch[1]);
+        let c = await getCheckout(env, keyMatch[1]);
         if (!c) return json({ error: 'not-found' }, 404);
         const who = normContact(url.searchParams.get('contact'));
         const same = who && (who === normContact(c.email) || who === normContact(c.contact));
         // Fallback anti-webhook-perdido: revalida no MP a cada 45s.
         if (c.status === 'pending' && Date.now() - Number(c.last_check || 0) > 45_000) {
-          c.last_check = Date.now();
-          await settleCheckout(env, c);
-          await saveCheckout(env, c);
-        }
-        // Retentativa de e-mail: pago mas ainda não entregue → tenta a cada poll.
-        if (c.status === 'paid' && c.license_key && !c.email_sent && /@/.test(c.email || '')) {
-          const r = await sendKeyEmail(env, { to: c.email, key: c.license_key, days: daysOf(env, c), plan: planLabelOf(env, c) });
-          c.email_sent = r.sent ? 1 : 0;
-          c.updated_at = new Date().toISOString();
-          await saveCheckout(env, c);
+          c = await settleCheckout(env, c);
         }
         if (c.status !== 'paid') return json({ status: c.status });
+        const emailSent = await deliverKey(env, c);
         if (!same) return json({ error: 'contact-mismatch' }, 403);
         // Cota de aparelhos (2 por chave, sem punição): registra quem recebe
         // via servidor; o 3º distinto não recebe (ativação manual offline segue
@@ -801,23 +842,23 @@ export default {
         if (device) {
           const nowSec = Math.floor(Date.now() / 1000);
           await env.DB.prepare('DELETE FROM device_slots WHERE expires_at < ?').bind(nowSec).run();
-          const slots = await env.DB.prepare(
-            'SELECT device_id FROM device_slots WHERE license_key = ?',
-          ).bind(c.license_key).all();
-          const known = (slots.results || []).map((r) => r.device_id);
-          if (!known.includes(device)) {
-            if (known.length >= 2) {
-              console.error('device-limit:', c.checkout_id);
-              return json({ error: 'device-limit', devices: 2 }, 403);
-            }
-            const paidAt = Date.parse(c.paid_at || c.created_at || '') / 1000 || nowSec;
-            const expires = Math.floor(paidAt) + Math.max(1, Number(c.days || 30)) * 86400;
-            await env.DB.prepare(
-              'INSERT OR IGNORE INTO device_slots (license_key, device_id, contact, expires_at, first_seen) VALUES (?, ?, ?, ?, ?)',
-            ).bind(c.license_key, device, who, expires, new Date().toISOString()).run();
+          const paidAt = Date.parse(c.paid_at || c.created_at || '') / 1000 || nowSec;
+          const expires = Math.floor(paidAt) + Math.max(1, Number(c.days || 30)) * 86400;
+          // Inserção atômica sob o teto de 2 slots (evita TOCTOU com requisições paralelas).
+          await env.DB.prepare(
+            `INSERT OR IGNORE INTO device_slots (license_key, device_id, contact, expires_at, first_seen)
+             SELECT ?, ?, ?, ?, ?
+             WHERE (SELECT COUNT(*) FROM device_slots WHERE license_key = ?) < 2`,
+          ).bind(c.license_key, device, who, expires, new Date().toISOString(), c.license_key).run();
+          const registered = await env.DB.prepare(
+            'SELECT 1 AS ok FROM device_slots WHERE license_key = ? AND device_id = ?',
+          ).bind(c.license_key, device).first();
+          if (!registered) {
+            console.error('device-limit:', c.checkout_id);
+            return json({ error: 'device-limit', devices: 2 }, 403);
           }
         }
-        return json({ status: 'paid', key: c.license_key, emailSent: !!c.email_sent });
+        return json({ status: 'paid', key: c.license_key, emailSent });
       }
 
       // Recuperação de chave (trocou de aparelho, formatou, perdeu e-mail).
@@ -856,10 +897,7 @@ export default {
         if (url.searchParams.get('release') === '1') {
           await env.DB.prepare('DELETE FROM device_slots WHERE license_key = ?').bind(c.license_key).run();
         }
-        const r = await sendKeyEmail(env, { to: c.email, key: c.license_key, days: daysOf(env, c), plan: planLabelOf(env, c) });
-        c.email_sent = r.sent ? 1 : 0;
-        c.updated_at = new Date().toISOString();
-        await saveCheckout(env, c);
+        await deliverKey(env, c, true);
         return json({ status: 'sent' });
       }
 
@@ -967,6 +1005,7 @@ export default {
             to,
             subject,
             text: message,
+            signal: AbortSignal.timeout(15_000),
             html: broadcastEmailHtml({
               tag, subject, message,
               support: canReply(env)
@@ -1013,9 +1052,8 @@ export default {
           try {
             const c = await findByMpId(env, paymentId);
             if (!c) return; // desconhecido: nada a liquidar
-            c.last_check = Date.now();
-            await settleCheckout(env, c);
-            await saveCheckout(env, c);
+            const canonical = await settleCheckout(env, c);
+            await deliverKey(env, canonical);
           } catch (err) {
             // Poll do app (45s) cobre a falha — nunca quebra a venda.
             console.error('webhook settle:', err?.message || err);

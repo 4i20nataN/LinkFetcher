@@ -6,6 +6,8 @@
 
 import { describe, it, expect } from 'vitest';
 import { atob, btoa } from 'node:buffer';
+import { DatabaseSync } from 'node:sqlite';
+import { readFileSync } from 'node:fs';
 
 import worker, { extractPaymentId, mintKeyFor, pickRecoverable, verifySignature } from './worker.mjs';
 import { verifyLicenseKey } from '../../src/core/license/license.ts';
@@ -88,18 +90,18 @@ describe('emissão de chave LF1 (round-trip com o verificador do app)', () => {
   });
 });
 
-describe('webhook: verifySignature (HMAC-SHA256, ts ±5min)', () => {
-  const secret = 'wh-secret';
-  const sign = async (dataId, requestId, tsSec, sk = secret) => {
-    const manifest = `id:${dataId};request-id:${requestId};ts:${tsSec};`;
-    const key = await crypto.subtle.importKey('raw', enc.encode(sk), { name: 'HMAC', hash: 'SHA-256' }, false, [
-      'sign',
-    ]);
-    const sig = await crypto.subtle.sign('HMAC', key, enc.encode(manifest));
-    const hexStr = [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('');
-    return `ts=${tsSec},v1=${hexStr}`;
-  };
+const secret = 'wh-secret';
+const sign = async (dataId, requestId, tsSec, sk = secret) => {
+  const manifest = `id:${dataId};request-id:${requestId};ts:${tsSec};`;
+  const key = await crypto.subtle.importKey('raw', enc.encode(sk), { name: 'HMAC', hash: 'SHA-256' }, false, [
+    'sign',
+  ]);
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(manifest));
+  const hexStr = [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  return `ts=${tsSec},v1=${hexStr}`;
+};
 
+describe('webhook: verifySignature (HMAC-SHA256, ts ±5min)', () => {
   it('aceita assinatura fresca e rejeita adulterações', async () => {
     const nowMs = Date.now();
     const ts = Math.floor(nowMs / 1000);
@@ -494,4 +496,152 @@ describe('GET /api/recover', () => {
       expect(deletes(logOk)).toBe(1);
     });
   });
+});
+
+// Mesma SQL do D1, com SQLite em memória. A rede inteira é simulada.
+async function withSale(test) {
+  const db = new DatabaseSync(':memory:');
+  db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
+  const { env, spkiB64 } = await genPair();
+  Object.assign(env, {
+    MP_ACCESS_TOKEN: 'fake-mp', MP_WEBHOOK_SECRET: secret, BREVO_API_KEY: 'fake-brevo',
+    SMTP_FROM: 'teste@example.com',
+    DB: {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        return { bind: (...args) => ({
+          first: async () => stmt.get(...args) ?? null,
+          all: async () => ({ results: stmt.all(...args) }),
+          run: async () => ({ meta: stmt.run(...args) }),
+        }) };
+      },
+    },
+  });
+  const buyer = 'buyer@example.com';
+  const row = () => db.prepare('SELECT * FROM checkouts').get();
+  const mail = [];
+  const payment = { status: 'approved', currency_id: 'BRL' };
+  const mock = { payment: async () => payment, send: async () => 201 };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (url === 'https://api.mercadopago.com/v1/payments') {
+      const body = JSON.parse(init.body);
+      payment.external_reference = body.external_reference;
+      payment.transaction_amount = body.transaction_amount;
+      return Response.json({ id: 123 }, { status: 201 });
+    }
+    if (url === 'https://api.mercadopago.com/v1/payments/123') return Response.json(await mock.payment());
+    if (url === 'https://api.brevo.com/v3/smtp/email') {
+      mail.push({ persisted: row().license_key, body: JSON.parse(init.body) });
+      return Response.json({}, { status: await mock.send() });
+    }
+    throw new Error('URL inesperada no teste');
+  };
+  try {
+    const headers = { 'cf-connecting-ip': '192.0.2.22', 'content-type': 'application/json' };
+    const created = await call('/api/checkout', {
+      method: 'POST', headers, body: JSON.stringify({ email: buyer }),
+    }, env);
+    expect(created.status).toBe(201);
+    const { checkoutId } = await created.json();
+    db.exec('UPDATE checkouts SET last_check = 0');
+    const poll = async () => (await call(`/api/key/${checkoutId}?contact=${buyer}&device=demo`, { headers }, env)).json();
+    const recover = async () => (await call(`/api/recover?contact=${buyer}`, { headers }, env)).json();
+    const webhook = async () => {
+      const signature = await sign('123', 'request', Math.floor(Date.now() / 1000));
+      const tasks = [];
+      const res = await worker.fetch(new Request('https://lic.example/api/webhook/mercadopago?id=123', {
+        method: 'POST', headers: { 'x-signature': signature, 'x-request-id': 'request' },
+      }), env, { waitUntil: (task) => tasks.push(task) });
+      expect(res.status).toBe(200);
+      await Promise.all(tasks);
+    };
+    await test({ db, row, mail, payment, mock, poll, recover, webhook, spkiB64 });
+  } finally {
+    globalThis.fetch = realFetch;
+    db.close();
+  }
+}
+
+describe('confirmação de venda no SQLite', () => {
+  it('webhook e dois polls pendentes entregam somente a chave gravada, com um envio', () =>
+    withSale(async ({ db, row, mail, payment, mock, poll, webhook, spkiB64 }) => {
+      // Todos leem pending antes da primeira confirmação. Bloqueia o Brevo
+      // para que outro poll veja uma entrega ainda sem confirmação.
+      const payments = Promise.withResolvers();
+      const sending = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      let count = 0;
+      mock.payment = async () => {
+        if (++count === 3) payments.resolve();
+        await payments.promise;
+        return payment;
+      };
+      mock.send = async () => { sending.resolve(); await release.promise; return 201; };
+      const all = Promise.all([webhook(), poll(), poll()]);
+      await sending.promise;
+      const during = await poll();
+      release.resolve();
+      const [, first, second] = await all;
+      await webhook();
+      const key = row().license_key;
+      expect((await verifyLicenseKey(key, spkiB64)).valid).toBe(true);
+      expect(during).toEqual({ status: 'paid', key, emailSent: false });
+      expect([first.key, second.key]).toEqual([key, key]);
+      expect(await poll()).toEqual({ status: 'paid', key, emailSent: true });
+      expect(db.prepare('SELECT license_key FROM device_slots').all()).toEqual([{ license_key: key }]);
+      expect(mail).toHaveLength(1);
+      expect(mail[0].persisted).toBe(key);
+      expect(mail[0].body.textContent).toContain(key);
+    }));
+
+  it('reaproveita a chave após falha, recupera reserva abandonada e preserva reenvio manual', () =>
+    withSale(async ({ db, row, mail, mock, poll, recover }) => {
+      mock.send = async () => 503;
+      const first = await poll();
+      expect(first).toEqual({ status: 'paid', key: row().license_key, emailSent: false });
+      expect(row().last_check).toBe(0);
+      expect(mail).toHaveLength(1);
+      db.prepare('UPDATE checkouts SET last_check = ?').run(Date.now());
+      expect(await poll()).toEqual(first);
+      expect(mail).toHaveLength(1);
+      db.prepare('UPDATE checkouts SET last_check = ?').run(Date.now() - 61_000);
+      mock.send = async () => 201;
+      expect(await poll()).toEqual({ ...first, emailSent: true });
+      expect(await recover()).toEqual({ status: 'sent' });
+      mock.send = async () => 503;
+      expect(await recover()).toEqual({ status: 'sent' });
+      expect((await poll()).emailSent).toBe(true);
+      expect(mail).toHaveLength(4);
+      for (const m of mail) expect(m.body.textContent).toContain(first.key);
+    }));
+
+  it('resposta pending atrasada não desfaz pagamento nem entrega já confirmados', () =>
+    withSale(async ({ row, mail, payment, mock, poll, webhook }) => {
+      const started = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      mock.payment = async () => {
+        started.resolve();
+        await release.promise;
+        return { status: 'pending' };
+      };
+      const late = poll();
+      await started.promise;
+      mock.payment = async () => payment;
+      await webhook();
+      const paid = row();
+      release.resolve();
+      expect(await late).toEqual({ status: 'paid', key: paid.license_key, emailSent: true });
+      expect(row()).toEqual(paid);
+      expect(mail).toHaveLength(1);
+    }));
+
+  it('recusa pagamento aprovado sem external_reference correspondente', () =>
+    withSale(async ({ row, mail, payment, mock, poll }) => {
+      mock.payment = async () => ({ ...payment, external_reference: undefined });
+      expect(await poll()).toEqual({ status: 'amount_mismatch' });
+      expect(row().status).toBe('amount_mismatch');
+      expect(row().license_key).toBeNull();
+      expect(mail).toHaveLength(0);
+    }));
 });

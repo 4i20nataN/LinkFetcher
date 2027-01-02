@@ -37,14 +37,30 @@ export const FavoritesView: React.FC = () => {
     setActiveTab('analyze');
   };
 
-  const handleExportFavorites = () => {
+  const handleExportFavorites = async () => {
     try {
       const dataStr = JSON.stringify(favorites, null, 2);
+      const filename = `favorites-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      const isAndroid = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
+      const isTauri = typeof window !== 'undefined' && ('__TAURI__' in window || '__TAURI_INTERNALS__' in window);
+      if (isAndroid && isTauri) {
+        const { invoke } = await import('@tauri-apps/api/core');
+        const { writeFile } = await import('@tauri-apps/plugin-fs');
+        const { join } = await import('@tauri-apps/api/path');
+        const dir = await invoke<string>('fs_get_downloads_path');
+        const filePath = await join(dir, filename);
+        await writeFile(filePath, new TextEncoder().encode(dataStr));
+        await invoke('plugin:ytdlp|publishFile', {
+          path: filePath,
+          subdir: settings.mobilePublicSubdir ?? 'LinkFetcher',
+        });
+        return;
+      }
       const blob = new Blob([dataStr], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `favorites-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = filename;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);

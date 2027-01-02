@@ -1,311 +1,95 @@
-import type { MediaInfo, PlatformId, MediaFormat, PlaylistInfo, PlaylistItem } from '../../types';
+import type { MediaInfo, PlatformId, PlaylistInfo, PlaylistItem } from '../../types';
 import type { MediaProvider } from './MediaProvider';
 import { probePlaylistWithAdapter } from '../ytdlp/YtDlpAdapter';
-import { probeWithYtdlp, buildMediaInfoFromProbe } from './probeShared';
+import { directMediaType } from './probeShared';
 import { pickEntryThumbnail } from '../ytdlp/playlistUtils';
-import { PLATFORM_REGISTRY } from './platformConfigs';
+import { matchesHost, matchPlatformForUrl, PLATFORM_REGISTRY } from './platformConfigs';
 import { YtDlpProvider } from './YtDlpProvider';
 
-const rand = (min: number, max: number) => Math.floor(Math.random() * (max - min + 1)) + min;
+const imageHosts = ['img.susercontent.com', 'images.unsplash.com', 'picsum.photos', 'i.imgur.com'];
+const imagePath = /\.(?:webp|png|jpe?g|gif|bmp|svg|avif|tiff?|heic)$/i;
 
-// Provider de arquivo direto (imagem/áudio/vídeo por extensão ou host).
-export class DirectFileProvider implements MediaProvider {
-  id: PlatformId = 'generic';
+function isImage(url: URL) {
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+  if (imagePath.test(url.pathname)) return true;
+  const host = url.hostname.replace(/\.$/, '');
+  return !directMediaType(url.pathname) && imageHosts.some(domain => matchesHost(host, domain));
+}
+
+function measureImage(url: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    const cleanup = () => {
+      clearTimeout(timer);
+      image.onload = image.onerror = null;
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      image.removeAttribute('src');
+      reject(new Error('Tempo limite ao carregar a imagem.'));
+    }, 15_000);
+    image.referrerPolicy = 'no-referrer';
+    image.onload = () => {
+      cleanup();
+      if (image.naturalWidth && image.naturalHeight) resolve(`${image.naturalWidth}×${image.naturalHeight}`);
+      else reject(new Error('Imagem sem dimensões válidas.'));
+    };
+    image.onerror = () => {
+      cleanup();
+      reject(new Error('Não foi possível carregar a imagem.'));
+    };
+    image.src = url;
+  });
+}
+
+// Arquivos de áudio e vídeo usam o mesmo probe real das páginas web.
+export class DirectFileProvider extends YtDlpProvider {
   name = 'Arquivo Direto';
-  domains = [
-    /[./](webp|png|jpg|jpeg|gif|bmp|svg|mp3|wav|ogg|m4a|mp4|webm|mov|mkv|aac|flac)([?#/]|$)/i,
-    /susercontent\.com/i,
-    /unsplash\.com/i,
-    /image/i,
-    /^data:image/i
-  ];
 
-  canHandle(url: string): boolean {
-    if (url.startsWith('data:')) return true;
-    const hasExtension = /[./](webp|png|jpg|jpeg|gif|bmp|svg|mp3|wav|ogg|m4a|mp4|webm|mov|mkv|aac|flac)([?#/]|$)/i.test(url);
-    const isImageHost = url.includes('down-br.img.susercontent.com') ||
-                        url.includes('images.unsplash.com') ||
-                        url.includes('picsum.photos') ||
-                        url.includes('image') ||
-                        url.includes('photo');
-    return hasExtension || isImageHost;
+  canHandle(url: string) {
+    try {
+      const parsed = new URL(url);
+      return isImage(parsed) || (['https:', 'http:'].includes(parsed.protocol) && !!directMediaType(parsed.pathname));
+    } catch {
+      return false;
+    }
   }
 
   async analyze(url: string): Promise<MediaInfo> {
-    let filename = 'arquivo_midia';
-    try {
-      if (url.startsWith('data:')) {
-        const mimeMatch = url.match(/^data:([^;]+);/);
-        const mime = mimeMatch ? mimeMatch[1] : 'image/png';
-        const ext = mime.split('/')[1] || 'png';
-        filename = `imagem_base64.${ext}`;
-      } else {
-        const parsed = new URL(url);
-        const pathname = parsed.pathname;
-        const lastSegment = pathname.substring(pathname.lastIndexOf('/') + 1);
-        if (lastSegment && lastSegment.includes('.')) {
-          filename = decodeURIComponent(lastSegment.split('?')[0]);
-        } else {
-          filename = parsed.hostname;
-        }
-      }
-    } catch (_) {}
-
-    const title = `Download: ${filename}`;
-
-    let type: 'image' | 'audio' | 'video' = 'image';
-    let duration = 'Imagem';
-    let resolution = 'Auto-detectada';
-    let formats: MediaFormat[] = [];
-    let codec = 'N/A';
-    let thumbnailUrl = url;
-
-    const isAudio = /[./](mp3|wav|ogg|m4a|aac|flac)([?#/]|$)/i.test(url);
-    const isVideo = /[./](mp4|webm|mov|mkv)([?#/]|$)/i.test(url);
-    const isImage = !isAudio && !isVideo || url.startsWith('data:image/');
-
-    if (isImage) {
-      type = 'image';
-      duration = 'Imagem';
-      resolution = 'Auto-detectada';
-      codec = 'PNG / JPEG / WebP';
-      thumbnailUrl = url;
-
-      formats = [
+    const parsed = new URL(url);
+    if (!isImage(parsed)) return super.analyze(url);
+    const resolution = await measureImage(url);
+    let title = parsed.pathname.split('/').pop() || parsed.hostname;
+    try { title = decodeURIComponent(title); } catch { /* mantém o segmento original */ }
+    return {
+      id: crypto.randomUUID(),
+      title,
+      author: parsed.hostname,
+      channel: parsed.hostname,
+      duration: '',
+      durationSeconds: 0,
+      resolution,
+      sizeEst: 'N/A',
+      formats: [
         { id: 'dir_img_orig', ext: 'png', quality: 'Formato PNG', sizeEst: 'N/A', sizeBytes: 0, codec: 'png', type: 'image' },
         { id: 'dir_img_webp', ext: 'webp', quality: 'Formato WebP', sizeEst: 'N/A', sizeBytes: 0, codec: 'webp', type: 'image' },
         { id: 'dir_img_jpg', ext: 'jpg', quality: 'Formato JPEG', sizeEst: 'N/A', sizeBytes: 0, codec: 'jpeg', type: 'image' },
-      ];
-
-      try {
-        await new Promise((resolve) => {
-          const img = new Image();
-          img.onload = () => {
-            resolution = `${img.naturalWidth}\u00d7${img.naturalHeight}`;
-            resolve(null);
-          };
-          img.onerror = () => {
-            resolution = '1200\u00d7800';
-            resolve(null);
-          };
-          img.src = url;
-        });
-      } catch (e) {
-        resolution = '1200\u00d7800';
-      }
-    } else if (isAudio) {
-      type = 'audio';
-      duration = '03:45';
-      resolution = 'Áudio';
-      codec = 'MP3 / WAV';
-      thumbnailUrl = 'https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=600&auto=format&fit=crop&q=60';
-
-      formats = [
-        { id: 'dir_aud_mp3', ext: 'mp3', quality: 'Qualidade MP3 (320kbps)', sizeEst: 'N/A', sizeBytes: 0, codec: 'mp3', type: 'audio' },
-        { id: 'dir_aud_wav', ext: 'wav', quality: 'Qualidade Original (WAV)', sizeEst: 'N/A', sizeBytes: 0, codec: 'pcm', type: 'audio' },
-      ];
-
-      try {
-        await new Promise((resolve) => {
-          const audio = new Audio(url);
-          audio.onloadedmetadata = () => {
-            const minutes = Math.floor(audio.duration / 60);
-            const seconds = Math.floor(audio.duration % 60);
-            duration = `${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
-            resolve(null);
-          };
-          audio.onerror = () => {
-            resolve(null);
-          };
-        });
-      } catch (e) {}
-    } else if (isVideo) {
-      type = 'video';
-      duration = '02:30';
-      resolution = '1920x1080';
-      codec = 'H.264 / AAC';
-      thumbnailUrl = 'https://images.unsplash.com/photo-1492691527719-9d1e07e534b4?w=600&auto=format&fit=crop&q=60';
-
-      formats = [
-        { id: 'dir_vid_mp4', ext: 'mp4', quality: 'HD Original (MP4)', sizeEst: 'N/A', sizeBytes: 0, codec: 'h264 / aac', type: 'video' },
-        { id: 'dir_vid_webm', ext: 'webm', quality: 'HD Compresso (WebM)', sizeEst: 'N/A', sizeBytes: 0, codec: 'vp9', type: 'video' },
-        { id: 'dir_vid_mp3', ext: 'mp3', quality: 'Apenas Áudio (MP3)', sizeEst: 'N/A', sizeBytes: 0, codec: 'mp3', type: 'audio' },
-      ];
-
-      try {
-        await new Promise((resolve) => {
-          const video = document.createElement('video');
-          video.src = url;
-          video.preload = 'metadata';
-          video.onloadedmetadata = () => {
-            const minutes = Math.floor(video.duration / 60);
-            const seconds = Math.floor(video.duration % 60);
-            duration = `${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
-            if (video.videoWidth && video.videoHeight) {
-              resolution = `${video.videoWidth}x${video.videoHeight}`;
-            }
-            resolve(null);
-          };
-          video.onerror = () => {
-            resolve(null);
-          };
-        });
-      } catch (e) {}
-    }
-
-    let host = 'Arquivo Direto';
-    try {
-      const parsed = new URL(url);
-      host = parsed.hostname.replace('www.', '');
-    } catch (_) {}
-
-    return {
-      id: 'dir_' + rand(10000, 99999),
-      title,
-      author: host,
-      channel: host,
-      duration,
-      durationSeconds: 0,
-      resolution,
-      sizeEst: formats[0]?.sizeEst || 'N/A',
-      formats,
-      codec,
-      type,
-      publishDate: 'Não especificado',
-      views: undefined,
-      platform: 'generic',
+      ],
+      codec: '',
+      type: 'image',
+      platform: matchPlatformForUrl(url)?.id ?? 'generic',
       originalUrl: url,
-      thumbnailUrl,
-      status: 'success'
+      thumbnailUrl: url,
+      status: 'success',
     };
   }
 }
 
-// Fallback: tenta yt-dlp e gera item genérico se falhar.
-export class GenericProvider implements MediaProvider {
-  id: PlatformId = 'generic';
+export class GenericProvider extends YtDlpProvider {
   name = 'Link Web Genérico';
-  domains = [/.*/];
 
-  canHandle(_url: string): boolean {
+  canHandle(_url: string) {
     return true;
-  }
-
-  async analyze(url: string): Promise<MediaInfo> {
-    const isImage = /[./](webp|png|jpg|jpeg|gif|bmp|svg|avif|tiff)([?#/]|$)/i.test(url)
-      || url.toLowerCase().includes('image') || url.toLowerCase().includes('photo')
-      || url.toLowerCase().includes('pic') || url.startsWith('data:image/');
-
-    // yt-dlp não lida com imagem direta: pula o probe.
-    if (!isImage) {
-      try {
-        const metadata = await probeWithYtdlp(url);
-        return buildMediaInfoFromProbe(metadata, url, 'generic');
-      } catch {}
-    }
-
-    const domains = ['youtube', 'tiktok', 'instagram', 'facebook', 'x', 'reddit', 'soundcloud', 'spotify', 'twitch', 'pinterest', 'threads', 'vimeo'];
-    let matchedId: PlatformId = 'generic';
-    for (const dom of domains) {
-      if (url.toLowerCase().includes(dom)) {
-        matchedId = dom as PlatformId;
-        break;
-      }
-    }
-
-    const isAudio = !isImage && /[./](mp3|wav|ogg|m4a|aac|flac)([?#/]|$)/i.test(url) || url.toLowerCase().includes('audio') || url.toLowerCase().includes('sound');
-    const isVideo = !isImage && !isAudio && /[./](mp4|webm|mov|mkv)([?#/]|$)/i.test(url) || url.toLowerCase().includes('video') || url.toLowerCase().includes('movie') || url.toLowerCase().includes('clip');
-
-    let type: 'image' | 'audio' | 'video' = 'video';
-    let duration = '02:30';
-    let resolution = '1920x1080';
-    let codec = 'H.264 / AAC';
-    let thumbnailUrl = 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=600&auto=format&fit=crop&q=60';
-    let formats: MediaFormat[] = [];
-
-    if (isImage) {
-      type = 'image';
-      duration = 'Imagem';
-      resolution = 'Detectando...';
-      codec = 'Imagem';
-      thumbnailUrl = url.startsWith('data:') ? url : '';
-
-      try {
-        await new Promise<void>((resolve) => {
-          const img = new Image();
-          img.onload = () => {
-            resolution = `${img.naturalWidth}\u00d7${img.naturalHeight}`;
-            if (!thumbnailUrl) thumbnailUrl = url;
-            resolve();
-          };
-          img.onerror = () => {
-            resolution = 'Resolução desconhecida';
-            if (!thumbnailUrl) thumbnailUrl = url;
-            resolve();
-          };
-          img.src = url;
-        });
-      } catch {
-        resolution = 'Resolução desconhecida';
-        thumbnailUrl = url;
-      }
-
-      formats = [
-        { id: 'gen_i_png', ext: 'png', quality: 'Formato PNG', sizeEst: 'N/A', sizeBytes: 0, codec: 'png', type: 'image' },
-        { id: 'gen_i_webp', ext: 'webp', quality: 'Formato WebP', sizeEst: 'N/A', sizeBytes: 0, codec: 'webp', type: 'image' },
-        { id: 'gen_i_jpg', ext: 'jpg', quality: 'Formato JPEG', sizeEst: 'N/A', sizeBytes: 0, codec: 'jpeg', type: 'image' }
-      ];
-    } else if (isAudio) {
-      type = 'audio';
-      duration = '03:45';
-      resolution = 'Áudio';
-      codec = 'MP3 / WAV';
-      thumbnailUrl = 'https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=600&auto=format&fit=crop&q=60';
-      formats = [
-        { id: 'gen_a_mp3', ext: 'mp3', quality: 'Qualidade MP3 (320kbps)', sizeEst: 'N/A', sizeBytes: 0, codec: 'mp3', type: 'audio' },
-        { id: 'gen_a_wav', ext: 'wav', quality: 'Qualidade Original (WAV)', sizeEst: 'N/A', sizeBytes: 0, codec: 'pcm', type: 'audio' }
-      ];
-    } else {
-      type = 'video';
-      duration = '02:30';
-      resolution = '1920x1080';
-      codec = 'H.264 / AAC';
-      thumbnailUrl = 'https://images.unsplash.com/photo-1492691527719-9d1e07e534b4?w=600&auto=format&fit=crop&q=60';
-      formats = [
-        { id: 'gen_v_hd', ext: 'mp4', quality: 'HD Original', sizeEst: 'N/A', sizeBytes: 0, codec: 'h264 / aac', type: 'video' },
-        { id: 'gen_a_mp3', ext: 'mp3', quality: 'Áudio MP3 (320kbps)', sizeEst: 'N/A', sizeBytes: 0, codec: 'mp3', type: 'audio' }
-      ];
-    }
-
-    let host = 'Servidor Web';
-    try {
-      if (url.startsWith('data:')) {
-        host = 'Data URI';
-      } else {
-        const parsed = new URL(url);
-        host = parsed.hostname.replace('www.', '');
-      }
-    } catch (_) {}
-
-    return {
-      id: 'gen_' + rand(10000, 99999),
-      title: `Conteúdo extraído automaticamente de ${host}`,
-      author: host,
-      channel: host,
-      duration,
-      durationSeconds: 0,
-      resolution,
-      sizeEst: formats[0]?.sizeEst || 'N/A',
-      formats,
-      codec,
-      type,
-      publishDate: 'Não especificado',
-      views: undefined,
-      platform: matchedId,
-      originalUrl: url,
-      thumbnailUrl,
-      status: 'success'
-    };
   }
 }
 
@@ -341,8 +125,7 @@ export async function probePlaylistFull(
 ): Promise<PlaylistInfo> {
   const result = await probePlaylistWithAdapter({ url, ...options });
 
-  const provider = ProviderRegistry.getProviderForUrl(url);
-  const platform = (provider as any).platform as PlatformId || 'generic';
+  const platform = matchPlatformForUrl(url)?.id ?? 'generic';
 
   const entries: Record<string, unknown>[] = result.entries || [];
   const items: PlaylistItem[] = entries.map((entry, idx) => ({

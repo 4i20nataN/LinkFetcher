@@ -194,10 +194,17 @@ export function LicenseModal({ onClose }: { onClose: () => void }) {
     } catch (e) {
       const body = (e as { body?: { validUntil?: string; error?: string } })?.body;
       if (e instanceof Error && e.message === 'server-409') {
+        clearLastCheckout();
         const until = body?.validUntil ? new Date(body.validUntil).toLocaleDateString(isEn ? 'en' : 'pt-BR') : null;
         setPayError(until
           ? t(`Este e-mail já tem PRO ativo até ${until} — enviamos a chave pro seu e-mail.`, `This email already has PRO active until ${until} — we sent the key to your email.`)
           : t('Este e-mail já tem PRO ativo — enviamos a chave pro seu e-mail.', 'This email already has PRO active — we sent the key to your email.'));
+      } else if (e instanceof Error && e.message === 'server-429') {
+        setPayError(body?.error === 'too-many-pending'
+          ? t('Você já tem Pix pendentes em aberto. Pague um deles ou aguarde alguns minutos.', 'You already have open pending Pix payments. Pay one or wait a few minutes.')
+          : t('Muitas tentativas seguidas. Aguarde 1 minuto e tente de novo.', 'Too many attempts. Wait 1 minute and try again.'));
+      } else if (e instanceof Error && e.message === 'server-502') {
+        setPayError(t('Mercado Pago instável no momento. Tente de novo em instantes.', 'Mercado Pago is temporarily unavailable. Try again shortly.'));
       } else if (e instanceof Error && e.message === 'server-403' && (body?.error === 'captcha-required' || body?.error === 'captcha-failed')) {
         setCaptchaToken('');
         setPayError(t('Verificação anti-robô falhou. Confirme de novo e tente.', 'Bot check failed. Confirm again and retry.'));
@@ -341,14 +348,10 @@ export function LicenseModal({ onClose }: { onClose: () => void }) {
       const isTauri = typeof window !== 'undefined' && ('__TAURI__' in window || '__TAURI_INTERNALS__' in window);
       if (isTauri) {
         const { invoke } = await import('@tauri-apps/api/core');
-        const { writeFile } = await import('@tauri-apps/plugin-fs');
-        const { join } = await import('@tauri-apps/api/path');
-        let dir = '';
-        try {
-          dir = await invoke<string>('fs_get_downloads_path');
-        } catch { dir = ''; }
-        if (!dir) throw new Error('nodir');
-        await writeFile(await join(dir, 'linkfetcher-chave-pro.txt'), new TextEncoder().encode(content));
+        await invoke('fs_save_description', {
+          filename: 'linkfetcher-chave-pro.txt',
+          content,
+        });
       } else {
         const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
         const a = document.createElement('a');

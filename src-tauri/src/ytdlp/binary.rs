@@ -1,16 +1,15 @@
 //! Resolução e auto-download de yt-dlp + ffmpeg (zero-config, SHA + rename atômico).
 //! Contrato: docs/reference/media-binaries.md.
 
-use std::path::{Path, PathBuf};
 use sha2::Digest;
+use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::AsyncWriteExt;
 
 const YTDLP_TAG: &str = "2026.08.19";
 const FFMPEG_TAG: &str = "latest";
 #[cfg(target_os = "windows")]
-const FFMPEG_WIN_SHA256: &str =
-    "3fb73caf23f562bffb1db4c1218c7f3a8c9e6346b55d95a7d5d223b8afab802d";
+const FFMPEG_WIN_SHA256: &str = "3fb73caf23f562bffb1db4c1218c7f3a8c9e6346b55d95a7d5d223b8afab802d";
 #[cfg(not(target_os = "windows"))]
 const FFMPEG_LINUX_SHA256: &str =
     "073a09ba3e17535ef2233e655f3b3517268745ce42108dee97b00607b1d1a35e";
@@ -91,7 +90,10 @@ pub fn bin_dir(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 fn env_override(name: &str) -> Option<PathBuf> {
-    std::env::var(name).ok().map(PathBuf::from).filter(|p| p.is_file())
+    std::env::var(name)
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
 }
 
 pub fn ytdlp_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -143,30 +145,45 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
-        for cand in [format!("{name}.exe"), name.to_owned()] {
-            let p = dir.join(&cand);
-            if p.is_file() {
-                return Some(p);
-            }
+        // No Windows, exige .exe (evita shims POSIX sem extensão do Git Bash no PATH).
+        let p = dir.join(format!("{name}.exe"));
+        if p.is_file() {
+            return Some(p);
         }
     }
     None
 }
 
 /// Runtime JS p/ extração moderna do YouTube; vazio = extração degradada.
-// Só detecta o que já existe no sistema.
+// Detectado uma vez e cacheado (evita stat em todo o PATH a cada probe/download).
 pub fn js_runtime_args() -> Vec<String> {
-    for name in ["deno", "node", "quickjs", "bun"] {
-        if let Some(p) = find_in_path(name) {
-            eprintln!("[js_runtime] usando {name} em {}", p.display());
-            return vec![
-                "--js-runtimes".to_owned(),
-                format!("{name}:{}", p.to_string_lossy()),
-            ];
+    static CACHED: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        for name in ["deno", "node", "quickjs", "bun"] {
+            if let Some(p) = find_in_path(name) {
+                return vec![
+                    "--js-runtimes".to_owned(),
+                    format!("{name}:{}", p.to_string_lossy()),
+                ];
+            }
+        }
+        Vec::new()
+    });
+    CACHED.clone()
+}
+
+/// Rename com retry curto no Windows para locks transitórios do Defender/AV após `smoke()`.
+async fn rename_with_retry(from: &Path, to: &Path) -> Result<(), String> {
+    let mut attempt = 0;
+    loop {
+        match tokio::fs::rename(from, to).await {
+            Ok(()) => return Ok(()),
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 5 => {
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(80 * attempt)).await;
+            }
+            Err(e) => return Err(e.to_string()),
         }
     }
-    eprintln!("[js_runtime] nenhum runtime JS no PATH; extração degradada");
-    Vec::new()
 }
 
 /// `{ready, missing, binaryPath}` p/ overlay/reference/spec.
@@ -192,7 +209,8 @@ pub async fn ytdlp_status(app: AppHandle) -> Result<BinStatus, String> {
     let ffmpeg = ffmpeg_path(&app)?;
     let ffprobe = ffprobe_path(&app)?;
     let mut missing = Vec::new();
-    if !ytdlp.is_file() {
+    let present = ytdlp.is_file();
+    if !present {
         missing.push("yt-dlp".to_owned());
     }
     if !ffmpeg.is_file() {
@@ -202,18 +220,8 @@ pub async fn ytdlp_status(app: AppHandle) -> Result<BinStatus, String> {
         missing.push("ffprobe".to_owned());
     }
     // Versão p/ diagnóstico (best-effort: binário ausente/quebrado → None).
-    let version = if ytdlp.is_file() {
-        let mut cmd = tokio::process::Command::new(&ytdlp);
-        cmd.arg("--version");
-        cmd.kill_on_drop(true);
-        crate::proc::hide_console(&mut cmd);
-        match tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output()).await {
-            Ok(Ok(o)) if o.status.success() => {
-                Some(String::from_utf8_lossy(&o.stdout).trim().to_owned())
-                    .filter(|v| !v.is_empty())
-            }
-            _ => None,
-        }
+    let version = if present {
+        diagnostic_version(&ytdlp).await
     } else {
         None
     };
@@ -225,12 +233,65 @@ pub async fn ytdlp_status(app: AppHandle) -> Result<BinStatus, String> {
     })
 }
 
+#[cfg(not(target_os = "android"))]
+#[derive(PartialEq)]
+struct FileStamp {
+    path: PathBuf,
+    size: u64,
+    modified: std::time::SystemTime,
+}
+
+#[cfg(not(target_os = "android"))]
+impl FileStamp {
+    async fn read(path: &Path) -> Option<Self> {
+        let metadata = tokio::fs::metadata(path).await.ok()?;
+        Some(Self {
+            path: path.to_owned(),
+            size: metadata.len(),
+            modified: metadata.modified().ok()?,
+        })
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+async fn diagnostic_version(path: &Path) -> Option<String> {
+    static CACHE: tokio::sync::Mutex<Option<(FileStamp, String)>> =
+        tokio::sync::Mutex::const_new(None);
+    // Coalesce consultas simultâneas. O cache não decide prontidão ou integridade.
+    let mut cache = CACHE.lock().await;
+    let stamp = FileStamp::read(path).await;
+    if let Some((old, version)) = cache.as_ref() {
+        if stamp.as_ref() == Some(old) {
+            return Some(version.clone());
+        }
+    }
+    *cache = None;
+    let mut cmd = tokio::process::Command::new(path);
+    cmd.args(["--ignore-config", "--version"])
+        .kill_on_drop(true);
+    crate::proc::hide_console(&mut cmd);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() || version.is_empty() {
+        return None;
+    }
+    if let Some(stamp) = stamp {
+        if FileStamp::read(path).await.as_ref() == Some(&stamp) {
+            *cache = Some((stamp, version.clone()));
+        }
+    }
+    Some(version)
+}
+
 fn build_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent("LinkFetcher-setup")
-        // Só o de conexão: este client também baixa os binários (~190 MB) e
-        // um timeout total mataria linhas lentas. Os pedidos curtos (sums)
-        // levam `.timeout()` próprio no RequestBuilder.
+        .https_only(true)
+        // Limite de inatividade por leitura sem teto para o download inteiro.
+        .read_timeout(std::time::Duration::from_secs(60))
         .connect_timeout(std::time::Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             let host_ok = attempt.url().host_str().is_some_and(|h| {
@@ -238,7 +299,7 @@ fn build_client() -> Result<reqwest::Client, String> {
                     .iter()
                     .any(|a| h == *a || h.ends_with(&format!(".{a}")))
             });
-            if host_ok && attempt.previous().len() < 10 {
+            if attempt.url().scheme() == "https" && host_ok && attempt.previous().len() < 10 {
                 attempt.follow()
             } else {
                 attempt.stop()
@@ -276,99 +337,269 @@ fn emit_progress(
     );
 }
 
-/// Download com progresso em `.part`; retoma via Range e alimenta SHA incremental.
-async fn download_streamed(
-    client: &reqwest::Client,
-    app: &AppHandle,
-    file: &'static str,
-    url: &str,
-    part: &Path,
-    mut hasher: Option<&mut sha2::Sha256>,
-) -> Result<u64, String> {
-    let mut resume_from: u64 = 0;
-    if part.is_file() {
-        resume_from = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
-        if resume_from > 0 {
-            if let Some(h) = hasher.as_deref_mut() {
-                let mut f = std::fs::File::open(part).map_err(|e| e.to_string())?;
-                std::io::copy(&mut f, &mut *h).map_err(|e| e.to_string())?;
-            }
-        }
-    }
-    let mut req = client.get(url);
-    if resume_from > 0 {
-        req = req.header("Range", format!("bytes={resume_from}-"));
-    }
-    let mut resp = req.send().await.map_err(|e| format!("download {file}: {e}"))?;
-    // 416 = `.part` completo; 200 com Range = servidor ignorou, recomeça.
-    if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-        return Ok(resume_from);
-    }
-    if !resp.status().is_success() {
-        return Err(format!("download {file}: HTTP {}", resp.status()));
-    }
-    let resumed = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-    let (received_start, open_resume) = if resumed {
-        (resume_from, true)
-    } else {
-        if resume_from > 0 {
-            // Servidor ignorou o Range: descarta prefixo e zera o hash.
-            let _ = std::fs::remove_file(part);
-            if let Some(h) = hasher.as_deref_mut() {
-                *h = sha2::Sha256::new();
-            }
-        }
-        (0, false)
-    };
-    let total = resp.content_length().unwrap_or(0) + if resumed { resume_from } else { 0 };
-    if total > MAX_BYTES {
-        return Err(format!("download {file}: {total} bytes acima do limite"));
-    }
-    let mut open_opts = tokio::fs::OpenOptions::new();
-    open_opts.create(true).write(true);
-    if open_resume {
-        open_opts.append(true);
-    } else {
-        open_opts.truncate(true);
-    }
-    let mut out = open_opts.open(part).await.map_err(|e| e.to_string())?;
-    let mut received: u64 = received_start;
-    let mut last_percent: u8 = u8::MAX;
-    emit_progress(app, "progress", file, received, total, None, None);
-    while let Some(bytes) = resp.chunk().await.map_err(|e| format!("download {file}: {e}"))? {
-        received += bytes.len() as u64;
-        if received > MAX_BYTES {
-            drop(out);
-            let _ = std::fs::remove_file(part);
-            return Err(format!("download {file}: acima do limite"));
-        }
-        if let Some(h) = hasher.as_deref_mut() {
-            h.update(&bytes);
-        }
-        out.write_all(&bytes)
-            .await
-            .map_err(|e| e.to_string())?;
-        let percent = if total > 0 {
-            (received as u128 * 100 / total as u128).min(100) as u8
-        } else {
-            0
-        };
-        if percent != last_percent {
-            last_percent = percent;
-            emit_progress(app, "progress", file, received, total, None, None);
-        }
-    }
-    out.flush().await.map_err(|e| e.to_string())?;
-    drop(out);
-    Ok(received)
+/// Condições de retomada para uma resposta ao pedido Range.
+#[derive(Debug, PartialEq)]
+enum Transfer {
+    Full,
+    Append(u64),
+    VerifyLocal,
+    Restart,
 }
 
-fn sha512_file(path: &Path) -> Result<String, String> {
-    use sha2::Digest;
-    let mut hasher = sha2::Sha512::new();
-    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    std::io::copy(&mut f, &mut hasher).map_err(|e| e.to_string())?;
-    Ok(hex::encode(hasher.finalize()))
+fn transfer(
+    status: reqwest::StatusCode,
+    offset: u64,
+    range: Option<&str>,
+    content_length: Option<u64>,
+) -> Result<Transfer, String> {
+    use reqwest::StatusCode;
+    match status {
+        StatusCode::OK => Ok(Transfer::Full),
+        // 416 não prova que o arquivo está completo. Sempre verifique o SHA.
+        StatusCode::RANGE_NOT_SATISFIABLE if offset > 0 => Ok(Transfer::VerifyLocal),
+        StatusCode::PARTIAL_CONTENT if offset > 0 => {
+            let interval = range.and_then(|value| {
+                let (chunk, total) = value.strip_prefix("bytes ")?.split_once('/')?;
+                let (from, to) = chunk.split_once('-')?;
+                Some((
+                    from.parse::<u64>().ok()?,
+                    to.parse::<u64>().ok()?,
+                    total.parse::<u64>().ok()?,
+                ))
+            });
+            match interval {
+                Some((from, to, total))
+                    if from == offset
+                        && total > offset
+                        && total <= MAX_BYTES
+                        && to == total - 1
+                        && content_length.is_none_or(|n| n == total - offset) =>
+                {
+                    Ok(Transfer::Append(total))
+                }
+                _ => Ok(Transfer::Restart),
+            }
+        }
+        _ => Err(format!("HTTP {status}")),
+    }
+}
+
+struct Asset<'a> {
+    file: &'static str,
+    url: &'a str,
+    part: &'a Path,
+    digest: &'a str,
+    size: Option<u64>,
+}
+
+impl Asset<'_> {
+    async fn resume_offset(&self) -> Result<u64, String> {
+        let part = self.part;
+        let offset = match tokio::fs::symlink_metadata(part).await {
+            Ok(m) if m.is_file() && m.len() <= self.size.unwrap_or(MAX_BYTES) => m.len(),
+            Ok(_) => {
+                tokio::fs::remove_file(part)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                0
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e.to_string()),
+        };
+        Ok(offset)
+    }
+
+    // false autoriza exatamente uma nova tentativa, sempre sem prefixo.
+    async fn verify_or_retry(
+        &self,
+        offset: u64,
+        received: u64,
+        total: u64,
+        actual: &str,
+    ) -> Result<bool, String> {
+        if (total == 0 || received == total) && self.valid(received, actual) {
+            return Ok(true);
+        }
+        tokio::fs::remove_file(self.part)
+            .await
+            .map_err(|e| e.to_string())?;
+        if offset > 0 {
+            return Ok(false);
+        }
+        Err(if self.file == "yt-dlp" {
+            "yt-dlp: SHA-512 não confere".into()
+        } else {
+            "ffmpeg: SHA-256 não confere".into()
+        })
+    }
+
+    fn valid(&self, size: u64, actual: &str) -> bool {
+        size > 0
+            && size <= MAX_BYTES
+            && self.size.is_none_or(|expected| size == expected)
+            && self.digest.eq_ignore_ascii_case(actual)
+    }
+}
+
+// A releitura do prefixo (até centenas de MB) não ocupa um worker async.
+async fn prefix_hash<D>(part: &Path, offset: u64) -> Result<D, String>
+where
+    D: Digest + std::io::Write + Send + 'static,
+{
+    if offset == 0 {
+        return Ok(D::new());
+    }
+    let path = part.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut hash = D::new();
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let n = std::io::copy(&mut file.take(offset + 1), &mut hash).map_err(|e| e.to_string())?;
+        if n != offset {
+            return Err("Arquivo parcial mudou durante a retomada".to_owned());
+        }
+        Ok(hash)
+    })
+    .await
+    .map_err(|_| "Falha ao ler arquivo parcial".to_owned())?
+}
+
+/// Um único retry sem Range se o prefixo estiver obsoleto ou corrompido.
+/// Falhas de rede preservam os bytes já gravados para o próximo setup.
+async fn download_streamed<D>(
+    client: &reqwest::Client,
+    app: &AppHandle,
+    asset: Asset<'_>,
+) -> Result<u64, String>
+where
+    D: Digest + std::io::Write + Send + 'static,
+{
+    let Asset {
+        file, url, part, ..
+    } = asset;
+    let mut offset = asset.resume_offset().await?;
+    loop {
+        let mut req = client.get(url);
+        if offset > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+        }
+        let network_error = |e: reqwest::Error| format!("download {file}: {}", e.without_url());
+        let mut resp = req.send().await.map_err(network_error)?;
+        let range = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok());
+        let plan = transfer(resp.status(), offset, range, resp.content_length())
+            .map_err(|e| format!("download {file}: {e}"))?;
+        let total = match plan {
+            Transfer::Full => {
+                offset = 0;
+                resp.content_length().unwrap_or(0)
+            }
+            Transfer::Append(total) => total,
+            Transfer::VerifyLocal => offset,
+            Transfer::Restart => {
+                tokio::fs::remove_file(part)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                offset = 0;
+                continue;
+            }
+        };
+        if total > MAX_BYTES {
+            return Err(format!("download {file}: tamanho acima do limite"));
+        }
+        let mut hash = prefix_hash::<D>(part, offset).await?;
+        let mut received = offset;
+        if plan != Transfer::VerifyLocal {
+            let output = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .append(offset > 0)
+                .truncate(offset == 0)
+                .open(part)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut out = tokio::io::BufWriter::with_capacity(128 * 1024, output);
+            let mut last_percent = 0;
+            emit_progress(app, "progress", file, received, total, None, None);
+            loop {
+                let bytes = match resp.chunk().await {
+                    Ok(Some(bytes)) => bytes,
+                    result => {
+                        out.flush().await.map_err(|e| e.to_string())?;
+                        result.map_err(network_error)?;
+                        break;
+                    }
+                };
+                received += bytes.len() as u64;
+                if received > MAX_BYTES {
+                    drop(out);
+                    let _ = tokio::fs::remove_file(part).await;
+                    return Err(format!("download {file}: acima do limite"));
+                }
+                Digest::update(&mut hash, &bytes);
+                out.write_all(&bytes).await.map_err(|e| e.to_string())?;
+                if let Some(percent) = (received * 100).checked_div(total) {
+                    if percent != last_percent {
+                        last_percent = percent;
+                        emit_progress(app, "progress", file, received, total, None, None);
+                    }
+                }
+            }
+        }
+        emit_progress(
+            app,
+            "progress",
+            file,
+            received,
+            received,
+            Some(if file == "yt-dlp" {
+                "Verificando integridade do yt-dlp…"
+            } else {
+                "Verificando integridade do ffmpeg…"
+            }),
+            None,
+        );
+        if asset
+            .verify_or_retry(offset, received, total, &hex::encode(hash.finalize()))
+            .await?
+        {
+            return Ok(received);
+        }
+        offset = 0;
+    }
+}
+
+async fn fetch_sum(
+    client: &reqwest::Client,
+    url: &str,
+    asset: &str,
+    digits: usize,
+) -> Result<String, String> {
+    let mut resp = client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(60))
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    if resp.status() != reqwest::StatusCode::OK {
+        return Err(format!("Lista de hashes: HTTP {}", resp.status()));
+    }
+    let mut data = Vec::new();
+    while let Some(bytes) = resp
+        .chunk()
+        .await
+        .map_err(|e| e.without_url().to_string())?
+    {
+        if data.len() + bytes.len() > 1024 * 1024 {
+            return Err("Lista de hashes excede o limite".into());
+        }
+        data.extend_from_slice(&bytes);
+    }
+    parse_sums(&String::from_utf8_lossy(&data), asset)
+        .filter(|hash| hash.len() == digits && hash.bytes().all(|c| c.is_ascii_hexdigit()))
+        .ok_or_else(|| format!("Hash ausente ou inválido para {asset}"))
 }
 
 /// Extrai o hash do asset de somas estilo GNU.
@@ -421,22 +652,24 @@ async fn smoke(bin: &Path, file: &str) -> Result<(), String> {
         "--version"
     };
     let mut cmd = tokio::process::Command::new(bin);
+    if file == "yt-dlp" {
+        cmd.arg("--ignore-config");
+    }
     cmd.arg(flag);
     cmd.kill_on_drop(true);
     crate::proc::hide_console(&mut cmd);
     // Binário quebrado/pentente pode nunca responder: sem deadline o setup
     // fica preso e `ENSURE_RUNNING` nunca libera.
-    let out = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let out = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.status())
         .await
         .map_err(|_| format!("smoke {file}: tempo esgotado (30s)"))?
         .map_err(|e| format!("smoke {file}: {e}"))?;
-    if out.status.success() {
+    if out.success() {
         Ok(())
     } else {
-        Err(format!(
-            "smoke {file}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ))
+        Err(format!("smoke {file}: {out}"))
     }
 }
 
@@ -448,49 +681,54 @@ async fn ensure_ytdlp(client: &reqwest::Client, app: &AppHandle) -> Result<PathB
             emit_progress(app, "done", "yt-dlp", 1, 1, None, None);
             return Ok(dest);
         }
-        let _ = std::fs::remove_file(&dest);
+        if env_override("YTDLP_PATH").is_some() {
+            return Err("O yt-dlp configurado não passou no teste".into());
+        }
     }
-    let url = format!(
-        "https://github.com/yt-dlp/yt-dlp/releases/download/{YTDLP_TAG}/{YTDLP_ASSET}"
-    );
+    let url =
+        format!("https://github.com/yt-dlp/yt-dlp/releases/download/{YTDLP_TAG}/{YTDLP_ASSET}");
     let part = dest.with_extension("part");
-    let fail = |e: String| {
-        let _ = std::fs::remove_file(&part);
-        e
-    };
-    let received = download_streamed(client, app, "yt-dlp", &url, &part, None)
+    let sums_url =
+        format!("https://github.com/yt-dlp/yt-dlp/releases/download/{YTDLP_TAG}/SHA2-512SUMS");
+    emit_progress(app, "progress", "yt-dlp", 0, 0, None, None);
+    let expected = fetch_sum(client, &sums_url, YTDLP_ASSET, 128)
         .await
-        .map_err(fail)?;
-    if received != YTDLP_EXPECTED_SIZE {
-        return Err(fail(format!(
-            "yt-dlp: tamanho {received} != esperado {YTDLP_EXPECTED_SIZE}"
-        )));
-    }
-    // Confere SHA-512 contra o SUMS do release.
-    emit_progress(app, "progress", "yt-dlp", received, received, Some("Verificando integridade do yt-dlp…"), None);
-    let sums_url = format!(
-        "https://github.com/yt-dlp/yt-dlp/releases/download/{YTDLP_TAG}/SHA2-512SUMS"
+        .map_err(|e| format!("yt-dlp sums: {e}"))?;
+    let total = download_streamed::<sha2::Sha512>(
+        client,
+        app,
+        Asset {
+            file: "yt-dlp",
+            url: &url,
+            part: &part,
+            digest: &expected,
+            size: Some(YTDLP_EXPECTED_SIZE),
+        },
+    )
+    .await?;
+    emit_progress(
+        app,
+        "progress",
+        "yt-dlp",
+        total,
+        total,
+        Some("Testando yt-dlp…"),
+        None,
     );
-    let sums = client
-        .get(&sums_url)
-        .timeout(std::time::Duration::from_secs(60))
-        .send()
+    // Mantém a extensão .exe no Windows durante o teste.
+    let tmp = dest.with_file_name(format!("new-{YTDLP_BIN}"));
+    make_executable(&part)?;
+    tokio::fs::rename(&part, &tmp)
         .await
-        .map_err(|e| fail(format!("yt-dlp sums: {e}")))?
-        .text()
-        .await
-        .map_err(|e| fail(format!("yt-dlp sums: {e}")))?;
-    let expected = parse_sums(&sums, YTDLP_ASSET)
-        .ok_or_else(|| fail(format!("yt-dlp: {YTDLP_ASSET} ausente no SHA2-512SUMS")))?;
-    let actual = sha512_file(&part).map_err(fail)?;
-    if actual != expected.to_lowercase() {
-        return Err(fail("yt-dlp: SHA-512 não confere".into()));
+        .map_err(|e| e.to_string())?;
+    if let Err(e) = smoke(&tmp, "yt-dlp").await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
     }
-    std::fs::rename(&part, &dest).map_err(|e| e.to_string())?;
-    make_executable(&dest)?;
-    emit_progress(app, "progress", "yt-dlp", received, received, Some("Testando yt-dlp…"), None);
-    smoke(&dest, "yt-dlp").await?;
-    let total = dest.metadata().map_err(|e| e.to_string())?.len();
+    if let Err(e) = rename_with_retry(&tmp, &dest).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
     emit_progress(app, "done", "yt-dlp", total, total, None, None);
     Ok(dest)
 }
@@ -648,69 +886,94 @@ fn install_ffmpeg(
 async fn ensure_ffmpeg(client: &reqwest::Client, app: &AppHandle) -> Result<PathBuf, String> {
     let dest = ffmpeg_path(app)?;
     let probe_dest = ffprobe_path(app)?;
-    if dest.is_file() && probe_dest.is_file() {
-        if smoke(&dest, "ffmpeg").await.is_ok() && smoke(&probe_dest, "ffprobe").await.is_ok() {
-            let total = dest.metadata().map_err(|e| e.to_string())?.len();
-            emit_progress(app, "done", "ffmpeg", total, total, None, None);
-            return Ok(dest);
-        }
-        let _ = std::fs::remove_file(&dest);
-        let _ = std::fs::remove_file(&probe_dest);
+    let (ffmpeg_ok, probe_ok) = tokio::join!(
+        async { dest.is_file() && smoke(&dest, "ffmpeg").await.is_ok() },
+        async { probe_dest.is_file() && smoke(&probe_dest, "ffprobe").await.is_ok() },
+    );
+    if ffmpeg_ok && probe_ok {
+        let total = dest.metadata().map_err(|e| e.to_string())?.len();
+        emit_progress(app, "done", "ffmpeg", total, total, None, None);
+        return Ok(dest);
+    }
+    let custom_ffmpeg = env_override("FFMPEG_PATH").is_some();
+    let custom_probe = env_override("FFPROBE_PATH").is_some();
+    if (custom_ffmpeg && !ffmpeg_ok) || (custom_probe && !probe_ok) {
+        return Err("O FFmpeg ou ffprobe configurado não passou no teste".into());
     }
     let url = format!(
         "https://github.com/BtbN/FFmpeg-Builds/releases/download/{FFMPEG_TAG}/{FFMPEG_ASSET}"
     );
-    let part = dest.with_extension("part");
-    let fail = |e: String| {
-        let _ = std::fs::remove_file(&part);
-        e
-    };
-    // Tag rolante: SHA incremental durante o download, sem reler depois.
-    let mut hasher = sha2::Sha256::new();
-    let received = download_streamed(client, app, "ffmpeg", &url, &part, Some(&mut hasher))
-        .await
-        .map_err(fail)?;
-    emit_progress(app, "progress", "ffmpeg", received, received, Some("Verificando integridade do ffmpeg…"), None);
-    // Confere contra o checksums da hora; pinado só de fallback.
+    let dir = bin_dir(app)?;
+    let part = dir.join(FFMPEG_BIN).with_extension("part");
     let sums_url = format!(
         "https://github.com/BtbN/FFmpeg-Builds/releases/download/{FFMPEG_TAG}/checksums.sha256"
     );
-    let expected_sha: String =
-        match client.get(&sums_url).timeout(std::time::Duration::from_secs(60)).send().await {
-        Ok(resp) => match resp.text().await {
-            Ok(text) => parse_sums(&text, FFMPEG_ASSET)
-                .unwrap_or_else(|| pinned_ffmpeg_sha().to_owned()),
-            Err(_) => pinned_ffmpeg_sha().to_owned(),
+    emit_progress(app, "progress", "ffmpeg", 0, 0, None, None);
+    let expected = fetch_sum(client, &sums_url, FFMPEG_ASSET, 64)
+        .await
+        .unwrap_or_else(|_| pinned_ffmpeg_sha().to_owned());
+    let received = download_streamed::<sha2::Sha256>(
+        client,
+        app,
+        Asset {
+            file: "ffmpeg",
+            url: &url,
+            part: &part,
+            digest: &expected,
+            size: None,
         },
-        Err(_) => pinned_ffmpeg_sha().to_owned(),
-    };
-    let actual = hex::encode(hasher.finalize());
-    if actual != expected_sha.to_lowercase() {
-        return Err(fail("ffmpeg: SHA-256 não confere".into()));
+    )
+    .await?;
+
+    // Extrai no disco do destino e publica só depois dos dois testes.
+    let tmp = dir.join(format!("new-{FFMPEG_BIN}"));
+    let probe_tmp = dir.join(format!("new-{FFPROBE_BIN}"));
+    emit_progress(
+        app,
+        "progress",
+        "ffmpeg",
+        received,
+        received,
+        Some("Extraindo ffmpeg…"),
+        None,
+    );
+    let install = async {
+        let source = part.clone();
+        let ff = tmp.clone();
+        let probe = probe_tmp.clone();
+        let handle = app.clone();
+        tokio::task::spawn_blocking(move || {
+            install_ffmpeg(&source, &ff, &probe, &handle, received)?;
+            make_executable(&ff)?;
+            make_executable(&probe)
+        })
+        .await
+        .map_err(|_| "Falha ao extrair FFmpeg".to_owned())??;
+        emit_progress(
+            app,
+            "progress",
+            "ffmpeg",
+            received,
+            received,
+            Some("Testando ffmpeg…"),
+            None,
+        );
+        let (ff, probe) = tokio::join!(smoke(&tmp, "ffmpeg"), smoke(&probe_tmp, "ffprobe"));
+        ff?;
+        probe?;
+        if !custom_ffmpeg {
+            rename_with_retry(&tmp, &dest).await?;
+        }
+        if !custom_probe {
+            rename_with_retry(&probe_tmp, &probe_dest).await?;
+        }
+        Ok::<(), String>(())
     }
-    // Extrai p/ temp + rename atômico pós-hash.
-    let tmp = dest.with_extension("new");
-    let probe_tmp = probe_dest.with_extension("new");
-    emit_progress(app, "progress", "ffmpeg", received, received, Some("Extraindo ffmpeg…"), None);
-    install_ffmpeg(&part, &tmp, &probe_tmp, app, received).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::remove_file(&probe_tmp);
-        fail(e)
-    })?;
-    let _ = std::fs::remove_file(&part);
-    make_executable(&tmp)?;
-    make_executable(&probe_tmp)?;
-    emit_progress(app, "progress", "ffmpeg", received, received, Some("Testando ffmpeg…"), None);
-    smoke(&tmp, "ffmpeg").await.inspect_err(|_e| {
-        let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::remove_file(&probe_tmp);
-    })?;
-    smoke(&probe_tmp, "ffprobe").await.inspect_err(|_e| {
-        let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::remove_file(&probe_tmp);
-    })?;
-    std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
-    std::fs::rename(&probe_tmp, &probe_dest).map_err(|e| e.to_string())?;
+    .await;
+    for path in [&part, &tmp, &probe_tmp] {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    install?;
     let total = dest.metadata().map_err(|e| e.to_string())?.len();
     emit_progress(app, "done", "ffmpeg", total, total, None, None);
     Ok(dest)
@@ -725,8 +988,7 @@ async fn ensure_binaries(app: &AppHandle) -> Result<(), String> {
 }
 
 /// Trava anti-duplo: colapsa execuções concorrentes numa só.
-static ENSURE_RUNNING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static ENSURE_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Dispara `ensure_binaries` em background; progresso via evento.
 #[cfg(target_os = "android")]
@@ -760,12 +1022,12 @@ impl Drop for EnsureGuard {
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
 pub async fn ytdlp_ensure_binaries(app: AppHandle) -> Result<(), String> {
-    let handle = app.clone();
+    let Some(guard) = EnsureGuard::acquire() else {
+        return Ok(());
+    };
+    let handle = app;
     tauri::async_runtime::spawn(async move {
-        let _guard = match EnsureGuard::acquire() {
-            Some(g) => g,
-            None => return,
-        };
+        let _guard = guard;
         if let Err(e) = ensure_binaries(&handle).await {
             let _ = handle.emit(
                 "binary-download",
@@ -814,5 +1076,117 @@ mod tests {
         let (name, path) = args[1].split_once(':').expect("nome:/caminho");
         assert!(["deno", "node", "quickjs", "bun"].contains(&name));
         assert!(std::path::Path::new(path).is_file());
+    }
+
+    #[test]
+    fn resume_requires_complete_matching_content_range() {
+        use reqwest::StatusCode as Code;
+        assert_eq!(
+            transfer(Code::OK, 4, None, Some(10)).unwrap(),
+            Transfer::Full
+        );
+        assert_eq!(
+            transfer(Code::PARTIAL_CONTENT, 4, Some("bytes 4-9/10"), Some(6)).unwrap(),
+            Transfer::Append(10)
+        );
+        for (range, len) in [
+            (None, None),
+            (Some("bytes 0-9/10"), Some(10)),
+            (Some("bytes 4-9/10"), Some(5)),
+            (Some("bytes 4-8/10"), None),
+            (Some("bytes 4-9/*"), None),
+            (Some("bytes 4-9/0"), None),
+        ] {
+            assert_eq!(
+                transfer(Code::PARTIAL_CONTENT, 4, range, len).unwrap(),
+                Transfer::Restart
+            );
+        }
+        assert!(transfer(Code::PARTIAL_CONTENT, 0, None, None).is_err());
+        assert!(transfer(Code::RANGE_NOT_SATISFIABLE, 0, None, None).is_err());
+        assert_eq!(
+            transfer(Code::RANGE_NOT_SATISFIABLE, 4, None, None).unwrap(),
+            Transfer::VerifyLocal
+        );
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn partial_file_must_pass_size_and_digest_even_on_416() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("asset.part");
+        let digest = hex::encode(sha2::Sha512::digest(b"abcdef"));
+        let asset = Asset {
+            file: "yt-dlp",
+            part: &path,
+            url: "",
+            size: Some(6),
+            digest: &digest,
+        };
+        assert_eq!(asset.resume_offset().await.unwrap(), 0);
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(asset.resume_offset().await.unwrap(), 0);
+        assert!(!asset.valid(0, &digest));
+        std::fs::write(&path, b"oversize").unwrap();
+        assert_eq!(asset.resume_offset().await.unwrap(), 0);
+        assert!(!path.exists());
+
+        std::fs::write(&path, b"abc").unwrap();
+        let offset = asset.resume_offset().await.unwrap();
+        assert_eq!(offset, 3);
+        let mut prefix = prefix_hash::<sha2::Sha512>(&path, offset).await.unwrap();
+        prefix.update(b"def");
+        assert!(asset.valid(6, &hex::encode(prefix.finalize())));
+        assert!(!asset.valid(5, &digest));
+
+        std::fs::write(&path, b"broken").unwrap();
+        assert!(prefix_hash::<sha2::Sha512>(&path, offset).await.is_err());
+        let bad = prefix_hash::<sha2::Sha512>(&path, 6).await.unwrap();
+        let bad = hex::encode(bad.finalize());
+        assert!(!asset.verify_or_retry(6, 6, 6, &bad).await.unwrap());
+        assert!(!path.exists());
+        std::fs::write(&path, b"broken").unwrap();
+        assert!(asset.verify_or_retry(0, 6, 6, &bad).await.is_err());
+        assert!(!path.exists());
+        std::fs::write(&path, b"abcdef").unwrap();
+        let good = prefix_hash::<sha2::Sha512>(&path, 6).await.unwrap();
+        assert!(asset
+            .verify_or_retry(6, 6, 6, &hex::encode(good.finalize()))
+            .await
+            .unwrap());
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn guard_allows_only_one_pending_setup() {
+        let pending = EnsureGuard::acquire().unwrap();
+        assert!(EnsureGuard::acquire().is_none());
+        drop(pending);
+        assert!(EnsureGuard::acquire().is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn version_is_cached_for_unchanged_file_and_reloaded_after_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("yt-dlp");
+        let count = dir.path().join("calls");
+        let install = |version| {
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\necho hit >> \"${{0%/*}}/calls\"\necho {version}\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        install("v1");
+        let (a, b) = tokio::join!(diagnostic_version(&path), diagnostic_version(&path));
+        assert_eq!(a.as_deref(), Some("v1"));
+        assert_eq!(a, b);
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), "hit\n");
+        install("v222");
+        assert_eq!(diagnostic_version(&path).await.as_deref(), Some("v222"));
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), "hit\nhit\n");
     }
 }

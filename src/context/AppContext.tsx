@@ -11,6 +11,7 @@ import { FavoritesProvider, useFavorites } from './FavoritesContext';
 import { DownloadsProvider, useDownloads } from './DownloadsContext';
 import { DownloadLaterProvider, useDownloadLater } from './DownloadLaterContext';
 import { DownloadEngine } from '../core/engine/DownloadEngine';
+import { hasPendingDownloads } from '../core/storage/downloadGuard';
 import { StorageService } from '../core/storage/Storage';
 import type { FavoriteItem, DownloadLaterItem, AppSettings, DownloadItem } from '../types';
 
@@ -31,7 +32,7 @@ interface AppContextType {
   setActiveTab: (tab: string) => void;
   selectedUrl: string;
   setSelectedUrl: (url: string) => void;
-  clearAllData: () => void;
+  clearAllData: () => 'busy' | 'failed' | 'ok';
 }
 
 // Combined hook that provides the same interface as before
@@ -42,10 +43,16 @@ export const useApp = (): AppContextType => {
   const { downloads } = useDownloads();
   const { downloadLater, addToDownloadLater, removeFromDownloadLater, isDownloadLater } = useDownloadLater();
 
-  const clearAllData = React.useCallback(() => {
-    StorageService.clearAllData();
-    DownloadEngine.clearHistory();
+  const clearAllData = React.useCallback((): 'busy' | 'failed' | 'ok' => {
+    if (hasPendingDownloads()) return 'busy';
+    try {
+      StorageService.clearAllData();
+    } catch {
+      return 'failed';
+    }
+    // clearHistory() salvaria novamente o histórico e o backup rotativo.
     window.location.reload();
+    return 'ok';
   }, []);
 
   return {

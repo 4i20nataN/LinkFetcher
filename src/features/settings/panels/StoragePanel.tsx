@@ -76,7 +76,7 @@ export function StoragePanel({ settings, updateSettings, t, isAndroid, mobileDir
             <input
               type="text"
               value={settings.defaultDir}
-              onChange={(e) => updateSettings({ defaultDir: e.target.value })}
+              readOnly
               className={`flex-1 min-w-0 px-3 py-2 rounded-xl lf-surface border border-zinc-800 text-xs lf-text-secondary font-mono focus:outline-none focus:ring-2 ${getAccentRingClass(settings)}`}
               placeholder={settings.language === 'en' ? 'Download folder path...' : 'Caminho da pasta de downloads...'}
             />

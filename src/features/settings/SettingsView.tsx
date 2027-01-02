@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
-import { StorageService } from '../../core/storage/Storage';
+import { clearMetadataCache } from '../../core/ytdlp/metadataCache';
 import {
   AlertCircle,
   Trash2, ShieldCheck,
@@ -33,10 +33,32 @@ export const SettingsView: React.FC = () => {
   };
 
   useEffect(() => {
-    if (isDesktop && (!settings.defaultDir || settings.defaultDir === 'Downloads')) {
+    try {
+      const pendingToast = sessionStorage.getItem('lf-import-toast');
+      if (pendingToast) {
+        sessionStorage.removeItem('lf-import-toast');
+        showToast(pendingToast);
+      }
+    } catch { /* sem sessionStorage */ }
+    if (!isDesktop) return;
+    const isTauri = typeof window !== 'undefined' && ('__TAURI__' in window || '__TAURI_INTERNALS__' in window);
+    if (!settings.defaultDir || settings.defaultDir === 'Downloads') {
       window.electron!.invoke('shell:getDownloadsPath').then((p: any) => {
         if (p && typeof p === 'string') {
           updateSettings({ defaultDir: p });
+        }
+      }).catch(() => {});
+    } else if (isTauri) {
+      import('@tauri-apps/api/core').then(({ invoke }) =>
+        invoke<boolean>('fs_validate_destination', { outputDir: settings.defaultDir })
+      ).then((ok) => {
+        if (!ok) {
+          window.electron!.invoke('shell:getDownloadsPath').then((p: any) => {
+            if (p && typeof p === 'string') updateSettings({ defaultDir: p });
+          }).catch(() => {});
+          showToast(settings.language === 'en'
+            ? 'Previous folder is unavailable; reset to Downloads. Reselect it if needed.'
+            : 'Pasta anterior indisponível; restaurada para Downloads. Selecione novamente se precisar.');
         }
       }).catch(() => {});
     }
@@ -51,15 +73,10 @@ export const SettingsView: React.FC = () => {
 
   const handleOpenFolder = async () => {
     if (isAndroid) {
-      // No Android abre a pasta do app (`defaultDir` é ignorado).
-      try {
-        const { invoke } = await import('@tauri-apps/api/core');
-        const dir = mobileDir || await invoke<string>('fs_get_downloads_path');
-          await invoke('fs_open_path', { targetPath: dir });
-      } catch (err: any) {
-        const detail = typeof err === 'string' ? err : err?.message;
-        showToast((settings.language === 'en' ? 'Failed to open: ' : 'Falha ao abrir: ') + (detail || ''));
-      }
+      const sub = settings.mobilePublicSubdir ?? 'LinkFetcher';
+      showToast(settings.language === 'en'
+        ? `Saved files appear in Downloads${sub ? `/${sub}` : ''} in your Files app.`
+        : `Arquivos salvos aparecem em Downloads${sub ? `/${sub}` : ''} no app Arquivos.`);
       return;
     }
     const downloadPath = settings.defaultDir || '';
@@ -68,7 +85,12 @@ export const SettingsView: React.FC = () => {
       return;
     }
     if (!isDesktop) return;
-    await window.electron!.invoke('shell:openPath', downloadPath);
+    try {
+      await window.electron!.invoke('shell:openPath', downloadPath);
+    } catch (err: any) {
+      const detail = typeof err === 'string' ? err : err?.message;
+      showToast((settings.language === 'en' ? 'Failed to open: ' : 'Falha ao abrir: ') + (detail || downloadPath));
+    }
   };
 
   const handleSelectFolder = async () => {
@@ -80,8 +102,20 @@ export const SettingsView: React.FC = () => {
     }
   };
 
-  const handleClearCache = () => {
-    StorageService.clearCache();
+  const handleClearCache = async () => {
+    clearMetadataCache();
+    try {
+      localStorage.removeItem('universal_downloader_analyzer_state');
+    } catch { /* ignore */ }
+    if (isAndroid) {
+      try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        await invoke('ytdlp_clear_cache');
+      } catch {
+        showToast(settings.language === 'en' ? 'Could not clear the Android media cache.' : 'Falha ao limpar o cache de mídia do Android.');
+        return;
+      }
+    }
     showToast(settings.language === 'en' ? 'App cache cleared successfully' : 'Cache do aplicativo limpo com sucesso');
   };
 
@@ -90,9 +124,12 @@ export const SettingsView: React.FC = () => {
       ? 'Are you sure you want to reset ALL settings, favorites, and download history? This action cannot be undone.'
       : 'Tem certeza de que deseja redefinir TODAS as configurações, favoritos e histórico de download? Esta ação não pode ser desfeita.';
     if (window.confirm(msg)) {
-      clearAllData();
-      showToast(settings.language === 'en' ? 'All data reset to defaults' : 'Todos os dados foram redefinidos para os padrões');
-      setTimeout(() => { window.location.reload(); }, 1000);
+      const result = clearAllData();
+      if (result === 'busy') {
+        showToast(settings.language === 'en' ? 'Finish or cancel all downloads first, including paused and queued items.' : 'Conclua ou cancele os downloads, inclusive pausados e na fila.');
+      } else if (result === 'failed') {
+        showToast(settings.language === 'en' ? 'Could not reset local data.' : 'Falha ao redefinir os dados locais.');
+      }
     }
   };
 

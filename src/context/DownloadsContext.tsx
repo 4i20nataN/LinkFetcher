@@ -6,8 +6,9 @@
 import React, { createContext, useContext, useState, useEffect, useMemo, useRef } from 'react';
 import type { DownloadItem } from '../types';
 import { DownloadEngine } from '../core/engine/DownloadEngine';
+import { createNotificationTracker } from '../core/engine/notificationTransitions';
 import { useSettings } from './SettingsContext';
-import { isAndroid } from '../core/ytdlp/YtDlpAdapter';
+import { isAndroid } from '../core/platform';
 
 interface DownloadsContextType {
   downloads: DownloadItem[];
@@ -17,9 +18,6 @@ const DownloadsContext = createContext<DownloadsContextType | undefined>(undefin
 
 export const DownloadsProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [downloads, setDownloads] = useState<DownloadItem[]>([]);
-  // Ids já vistos: evita notificar o histórico restaurado no boot.
-  const seenIds = useRef<Set<string> | null>(null);
-
   const { settings } = useSettings();
   // Settings via ref: o handler roda a cada tick — ler da store ali custa;
   // o ref acompanha sem re-assinar o listener.
@@ -27,26 +25,15 @@ export const DownloadsProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   settingsRef.current = settings;
 
   useEffect(() => {
+    const trackNotifications = createNotificationTracker();
     const handleUpdate = (items: DownloadItem[]) => {
       setDownloads(items);
-      if (seenIds.current === null) {
-        seenIds.current = new Set(items.map(i => i.id));
-        return;
-      }
+      const events = trackNotifications(items);
       const s = settingsRef.current;
-      if (s.notifications === false) {
-        for (const i of items) seenIds.current.add(i.id);
-        return;
-      }
-      // No Android o Kotlin já notifica: o caminho JS duplicaria o aviso.
-      if (isAndroid()) {
-        for (const i of items) seenIds.current.add(i.id);
-        return;
-      }
+      // Android já notifica pelo Kotlin. Não reproduzir avisos ao reativar.
+      if (!events.length || s.notifications === false || isAndroid()) return;
       const en = s.language === 'en';
-      for (const item of items) {
-        if (seenIds.current.has(item.id)) continue;
-        seenIds.current.add(item.id);
+      for (const item of events) {
         if (item.status === 'completed') {
           import('../native/notify').then(({ sendDownloadNotification }) =>
             sendDownloadNotification(

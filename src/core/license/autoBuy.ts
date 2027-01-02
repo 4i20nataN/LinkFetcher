@@ -19,8 +19,12 @@ export function autoBuyEnabled(): boolean {
 }
 
 async function api(path: string, init?: RequestInit) {
+  const signal = init?.signal ?? (typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
+    ? AbortSignal.timeout(15_000)
+    : undefined);
   const res = await fetch(`${LICENSE_SERVER_URL}${path}`, {
     ...init,
+    signal,
     headers: { 'content-type': 'application/json', ...(init?.headers || {}) },
   });
   if (!res.ok) {

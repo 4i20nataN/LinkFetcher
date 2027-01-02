@@ -23,9 +23,7 @@ export function LiveDownloadStats({ item, settings }: LiveDownloadStatsProps) {
   const id = item.id;
 
   useEffect(() => {
-    const onTick = (items: DownloadItem[]) => {
-      const it = items.find((i) => i.id === id);
-      if (!it) return;
+    const onTick = (it: DownloadItem) => {
       const en = langRef.current === 'en';
       if (barRef.current) {
         barRef.current.style.transform = `scaleX(${(it.progress / 100).toFixed(4)})`;
@@ -50,9 +48,9 @@ export function LiveDownloadStats({ item, settings }: LiveDownloadStatsProps) {
       if (speedRef.current) speedRef.current.textContent = formatSpeed(it.speed);
       if (etaRef.current) etaRef.current.textContent = formatEta(it.eta);
     };
-    DownloadEngine.addListener(onTick);
+    DownloadEngine.subscribeItem(id, onTick);
     return () => {
-      DownloadEngine.removeListener(onTick);
+      DownloadEngine.unsubscribeItem(id, onTick);
     };
   }, [id]);
 

@@ -1,49 +1,20 @@
 const DEFAULT_FORMAT = 'bestvideo+bestaudio/best';
 
-/** Injeta [fps<=N] nos seletores de vídeo (espelho do Rust). */
-function injectFpsFilter(format: string, fps: number): string {
-  const tag = `[fps<=${fps}]`;
-  let out = '';
-  let i = 0;
-  while (i < format.length) {
-    if (format.startsWith('bv*', i)) {
-      out += 'bv*';
-      i += 3;
-      let end = i;
-      while (format[end] === '[') {
-        let depth = 0;
-        let inQuotes = false;
-        let j = end;
-        while (j < format.length) {
-          const c = format[j];
-          if (c === '"') inQuotes = !inQuotes;
-          if (!inQuotes) {
-            if (c === '[') depth++;
-            else if (c === ']') {
-              depth--;
-              if (depth === 0) { j++; break; }
-            }
-          }
-          j++;
-        }
-        end = j;
-      }
-      out += format.slice(i, end) + tag;
-      i = end;
-      continue;
+// Os presets usam alternativas de vídeo/áudio separadas por / e +.
+// Mesmo contrato de select_format em args.rs, inclusive para vídeos verticais.
+function selectFormat(format: string, videoOnly: boolean, fps?: number): string {
+  return format.split('/').flatMap(branch => {
+    const [video, audio] = branch.split('+', 2);
+    const [selector] = video.split('[', 1);
+    const isVideo = ['bv', 'bv*', 'bestvideo', 'bestvideo*'].includes(selector);
+    if (videoOnly && ['ba', 'bestaudio', 'b', 'best'].includes(selector)) return [];
+    let result = videoOnly && isVideo ? 'bv' + video.slice(selector.length) : video;
+    if (isVideo && fps && fps > 0 && Number.isFinite(fps) && !video.includes('[fps')) {
+      result += `[fps<=${fps}]`;
     }
-    if (format.startsWith('bestvideo', i)) {
-      const after = i + 'bestvideo'.length;
-      if (format[after] !== '[') {
-        out += 'bestvideo' + tag;
-        i = after;
-        continue;
-      }
-    }
-    out += format[i];
-    i++;
-  }
-  return out;
+    if (!videoOnly && audio) result += '+' + audio;
+    return result ? [result] : [];
+  }).join('/') || 'bv';
 }
 
 /** Monta o preview dos args (espelha o spawn real; função pura). */
@@ -88,21 +59,11 @@ export function buildArgsPreview(item: {
     'download:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s',
   ];
 
-  let finalFormat = item.formatString || DEFAULT_FORMAT;
-
-  if (item.videoOnly) {
-    finalFormat = finalFormat
-      .replace(/\+ba\[ext=\w+\]/g, '')
-      .replace(/\+ba/g, '')
-      .replace(/\/ba/g, '')
-      .replace(/\/b/g, '')
-      .replace(/\/+$/, '') || 'bv*';
-  }
-
-  // Teto rígido de FPS no seletor (não sort): a resolução mantém prioridade.
-  if (!item.audioOnly && item.fpsMax && item.fpsMax > 0) {
-    finalFormat = injectFpsFilter(finalFormat, item.fpsMax);
-  }
+  const finalFormat = selectFormat(
+    item.formatString || (item.audioOnly ? 'bestaudio/best' : DEFAULT_FORMAT),
+    !!item.videoOnly && !item.audioOnly,
+    item.audioOnly ? undefined : item.fpsMax,
+  );
 
   args.push('--format', finalFormat);
 

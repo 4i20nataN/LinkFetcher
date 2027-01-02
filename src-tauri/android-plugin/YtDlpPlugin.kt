@@ -58,30 +58,23 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
         2, 8, 60L, java.util.concurrent.TimeUnit.SECONDS,
         java.util.concurrent.LinkedBlockingQueue()
     )
-    private val lastPaths = ConcurrentHashMap<String, String>()
+    // Até dois downloads e duas buscas nativas. A fila de limpeza pode
+    // aguardar a saída de um deles e nunca deve bloquear sua interrupção.
+    private val stopPool = java.util.concurrent.Executors.newFixedThreadPool(4)
+    private val cleanupPool = java.util.concurrent.Executors.newFixedThreadPool(2)
+    private val downloads = MediaJobs<YtDlpParsing.MobileProgress>(downloadExecutor, stopPool) {
+        YoutubeDL.getInstance().destroyProcessById(it)
+    }
+    private val searches = MediaJobs<Unit>(executor, stopPool) {
+        YoutubeDL.getInstance().destroyProcessById(it)
+    }
     private var webView: WebView? = null
     // Colaboradores sem estado do plugin (só Activity): notificações e arquivos.
     private val notifications = DlNotifications(activity)
     private val appFiles = AppFiles(activity)
-    // Jobs ativos (processId → início) + desfechos recentes: o `trigger()`
-    // não enfileira — evento emitido com o WebView suspenso (minimizar/sair)
-    // é descartado e o JS nunca recebe o `complete`, travando o item em
-    // `downloading` com o arquivo já em disco. `jobState` permite ao engine
-    // reconciliar na volta ao foreground sem reiniciar nada (reiniciar
-    // duplicaria o processo). A lib não expõe query não-destrutiva
-    // (só `destroyProcessById`), por isso o registro é nosso. `unknown` =
-    // sem registro: o frontend NÃO age — seguro por padrão.
-    private val activeJobs = ConcurrentHashMap<String, Long>()
-    // Último progresso parseado por job: o engine usa `jobProgress` para
-    // PULLAR o estado 1x/s (só Android). Push (trigger + CustomEvent) já
-    // falhou das duas formas neste aparelho — poll via invoke é
-    // request/response e não depende de listener, timing nem foreground.
-    private val lastProgress = ConcurrentHashMap<String, YtDlpParsing.MobileProgress>()
-    // Jobs que entraram em pós-processamento (ffmpeg: extração/merge):
-    // o poll `jobProgress` expõe p/ o engine marcar `processing` mesmo
-    // com o push morto. Limpo junto com lastProgress (retry/fim).
-    private val processingJobs = ConcurrentHashMap<String, Boolean>()
-    private data class FinishedJob(val ok: Boolean, val filePath: String?, val size: Long, val error: String?, val at: Long)
+    // O WebView pode perder o evento terminal em segundo plano.
+    // Guarde os últimos resultados para reconciliação pelo jobState.
+    private data class FinishedJob(val ok: Boolean, val filePath: String?, val size: Long, val error: String?, val at: Long, val subWarning: String? = null, val publicUri: String? = null)
     private val finishedJobs = ConcurrentHashMap<String, FinishedJob>()
     private fun rememberFinished(id: String, job: FinishedJob) {
         finishedJobs[id] = job
@@ -142,7 +135,7 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                 androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
             )
         } catch (e: Exception) {
-            Log.w(TAG, "receiver de update não registrado: ${e.message}")
+            Log.w(TAG, "receiver de update não registrado: ${e.javaClass.simpleName}")
         }
     }
 
@@ -170,7 +163,7 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                         // Throwable: init do Python pode falhar com Error.
                         // Não deixa a thread do executor morrer sem resolver
                         // o invoke (UI ficaria em "Analisando…" para sempre).
-                        Log.d(TAG, "ensureInitialized aviso: ${e.message}")
+                        Log.d(TAG, "ensureInitialized aviso: ${e.javaClass.simpleName}")
                     }
                 }
             }
@@ -197,7 +190,7 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                 true
             } else false
         } catch (e: Throwable) {
-            Log.w(TAG, "yt-dlp self-update sob demanda falhou: ${e.message}")
+            Log.w(TAG, "yt-dlp self-update sob demanda falhou: ${e.javaClass.simpleName}")
             false
         }
     }
@@ -215,21 +208,23 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                 androidx.core.app.ActivityCompat.requestPermissions(activity, arrayOf(perm), 9021)
             }
         } catch (e: Exception) {
-            Log.d(TAG, "permissão de notificação: ${e.message}")
+            Log.d(TAG, "permissão de notificação: ${e.javaClass.simpleName}")
         }
     }
 
     // Transporte duplo de progresso: trigger() (Tauri listen) + evaluateJavascript
     // (CustomEvent no window para WebView Android). O dedupe do engine absorve duplicatas.
-    private fun emitOnUi(event: String, build: JSObject.() -> Unit) {
+    private fun emitOnUi(event: String, job: MediaJobs<YtDlpParsing.MobileProgress>.Job? = null, build: JSObject.() -> Unit) {
         val data = JSObject()
         data.build()
         val jsonStr = data.toString()
         activity.runOnUiThread {
+            if (job != null && (job.cancelled || downloads.active(job.id)?.let { it !== job } == true)) return@runOnUiThread
             trigger(event, data)
             webView?.let { wv ->
+                val escapedEvent = JSONObject.quote(event)
                 val escapedJson = JSONObject.quote(jsonStr)
-                val js = "(function(){ try { var d = JSON.parse($escapedJson); window.dispatchEvent(new CustomEvent('$event', { detail: d })); } catch(e){} })();"
+                val js = "(function(){ try { var d = JSON.parse($escapedJson); window.dispatchEvent(new CustomEvent($escapedEvent, { detail: d })); } catch(e){} })();"
                 wv.evaluateJavascript(js, null)
             }
         }
@@ -244,6 +239,7 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
             invoke.reject("URL vazia")
             return
         }
+        val generation = infoCache.generation
         executor.execute cmd@{
             // Cache de probe: o dump CRU gravado pelo último probe desta URL
             // (o mesmo arquivo que o download usa via `--load-info-json`)
@@ -251,15 +247,15 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
             // análise instantânea também depois de reabrir o app: o cache JS
             // morre com a WebView, este não. Mesmo TTL do cache JS (10 min);
             // sessão expirada/URL assinada vencida continua indo para a rede.
-            readInfoCache(args.url, PROBE_INFO_CACHE_TTL_MS)?.let { cached ->
+            infoCache.read(args.url, PROBE_INFO_CACHE_TTL_MS)?.let { cached ->
                 try {
                     val obj = JSObject(cached)
                     YtDlpParsing.slimProbe(obj)
-                    Log.i(TAG, "probe cache hit (${cached.length} bytes) para ${args.url}")
+                    Log.i(TAG, "probe cache hit (${cached.length} bytes)")
                     invoke.resolve(obj)
                     return@cmd
                 } catch (e: Exception) {
-                    Log.d(TAG, "probe cache ilegível, indo para a rede: ${e.message}")
+                    Log.d(TAG, "probe cache ilegível, indo para a rede: ${e.javaClass.simpleName}")
                 }
             }
             ensureInitialized()
@@ -306,10 +302,17 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                     invoke.reject(YtDlpParsing.cleanError(response.err.ifBlank { response.out }))
                     return@cmd
                 }
-                // Cache do dump cru p/ o download da mesma URL pular a extração.
-                writeInfoCache(args.url, response.out)
+                // Grava o cache em background para liberar o IPC da UI imediatamente.
+                val rawOut = response.out
+                cleanupPool.execute {
+                    try {
+                        infoCache.write(args.url, rawOut, generation)
+                    } catch (e: Exception) {
+                        Log.d(TAG, "Falha ao gravar o cache: ${e.javaClass.simpleName}")
+                    }
+                }
                 try {
-                    val obj = JSObject(response.out)
+                    val obj = JSObject(rawOut)
                     // Enxuta antes do IPC (ver slimProbe): o dump cheio
                     // trava o parse em aparelho fraco.
                     YtDlpParsing.slimProbe(obj)
@@ -318,7 +321,7 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                     invoke.reject("probe: JSON inválido: ${e.message}")
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "probe falhou", e)
+                Log.e(TAG, "probe falhou: ${e.javaClass.simpleName}")
                 invoke.reject(e.message ?: "Erro desconhecido ao obter metadados")
             }
         }
@@ -395,7 +398,7 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                 title?.let { ret.put("title", it) }
                 invoke.resolve(ret)
             } catch (e: Exception) {
-                Log.e(TAG, "probePlaylist falhou", e)
+                Log.e(TAG, "probePlaylist falhou: ${e.javaClass.simpleName}")
                 invoke.reject(e.message ?: "Erro desconhecido na playlist")
             }
         }
@@ -410,7 +413,8 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
             invoke.reject("Busca vazia")
             return
         }
-        executor.execute cmd@{
+        val id = args.searchId?.takeIf { it.isNotBlank() } ?: "search-${System.nanoTime()}"
+        searches.submit(id, { invoke.reject(it) }) cmd@{ job ->
             ensureInitialized()
             YtDlpFast.prepare(activity.applicationContext)
             try {
@@ -425,8 +429,9 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                 args.proxy?.takeIf { it.isNotBlank() }?.let {
                     request.addOption("--proxy", it)
                 }
-                val response = YoutubeDL.getInstance().execute(request, "search-${System.nanoTime()}")
+                val response = job.runNative { YoutubeDL.getInstance().execute(request, it) }
                 if (response.exitCode != 0 && response.out.isBlank()) {
+                    job.finish()
                     invoke.reject(YtDlpParsing.cleanError(response.err.ifBlank { response.out }))
                     return@cmd
                 }
@@ -436,9 +441,11 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                         results.put(YtDlpParsing.mapSearchItem(JSONObject(line)))
                     } catch (_: Exception) { /* ignora */ }
                 }
+                job.finish()
                 invoke.resolve(JSObject().apply { put("results", results) })
             } catch (e: Exception) {
-                Log.e(TAG, "search falhou", e)
+                job.checkActive()
+                Log.e(TAG, "search falhou")
                 invoke.reject(e.message ?: "Falha na busca")
             }
         }
@@ -452,55 +459,18 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
     // direto para o download. TTL curto: URLs assinadas do YouTube vencem;
     // erro na troca re-executa com a URL normal (fallback em `execute`).
 
-    private fun infoCacheDir(): File =
-        File(activity.applicationContext.filesDir, "info-cache").apply { mkdirs() }
+    private val infoCache by lazy { InfoCache(File(activity.applicationContext.filesDir, "info-cache")) }
 
-    private fun infoCacheKey(url: String): String =
-        java.security.MessageDigest.getInstance("SHA-256").digest(url.toByteArray())
-            .joinToString("") { "%02x".format(it) }.substring(0, 32)
-
-    private fun infoCacheFile(url: String): File =
-        File(infoCacheDir(), infoCacheKey(url) + ".json")
-
-    private fun writeInfoCache(url: String, dump: String) {
-        try {
-            val clean = dump.trim()
-            if (clean.isBlank() || clean.length > 8_000_000) return
-            // NDJSON (playlist/mais de um vídeo): só o dump único é reprodutível.
-            if (clean.indexOf('\n') >= 0) return
-            val f = infoCacheFile(url)
-            val tmp = File(f.parentFile, f.name + ".tmp")
-            tmp.writeText(clean)
-            if (f.exists()) f.delete()
-            tmp.renameTo(f)
-            Log.i(TAG, "info-cache gravado com sucesso para $url (${clean.length} bytes)")
-            pruneInfoCache()
-        } catch (e: Exception) {
-            Log.d(TAG, "info-cache escreveu falhou (sem efeito): ${e.message}")
+    @Command
+    fun clearInfoCache(invoke: Invoke) {
+        cleanupPool.execute {
+            try {
+                infoCache.clear()
+                invoke.resolve(JSObject().apply { put("success", true) })
+            } catch (_: Exception) {
+                invoke.reject("Falha ao limpar o cache")
+            }
         }
-    }
-
-    // Dump fresco desta URL, ou null. Só o arquivo que o próprio probe
-    // gravou; `tmp`/arquivo truncado caem no catch de quem lê.
-    private fun readInfoCache(url: String, maxAgeMs: Long): String? {
-        val f = infoCacheFile(url)
-        if (!f.exists()) return null
-        if (System.currentTimeMillis() - f.lastModified() > maxAgeMs) return null
-        return try {
-            f.readText()
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun pruneInfoCache() {
-        try {
-            val now = System.currentTimeMillis()
-            val files = infoCacheDir().listFiles() ?: return
-            for (f in files) if (now - f.lastModified() > 6 * 3600_000L) f.delete()
-            val alive = files.filter { it.exists() }.sortedByDescending { it.lastModified() }
-            for (f in alive.drop(40)) f.delete()
-        } catch (_: Exception) { /* poda best-effort */ }
     }
 
     // Troca o par `-- <url>` por `--load-info-json <arquivo>` quando há
@@ -511,9 +481,7 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
             if (dashIdx >= 0 && dashIdx + 1 < argv.size) argv[dashIdx + 1] else ""
         }
         if (targetUrl.isBlank()) return null
-        val f = infoCacheFile(targetUrl)
-        if (!f.exists()) return null
-        if (System.currentTimeMillis() - f.lastModified() > 20 * 60_000L) return null
+        val f = infoCache.fresh(targetUrl, PROBE_INFO_CACHE_TTL_MS) ?: return null
 
         val dashIdx = argv.lastIndexOf("--")
         if (dashIdx >= 0 && dashIdx + 1 < argv.size && argv[dashIdx + 1] == targetUrl) {
@@ -522,7 +490,7 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
             out.removeAt(dashIdx)
             out.add("--load-info-json")
             out.add(f.absolutePath)
-            Log.i(TAG, "swapArgvToInfoCache: usando dump local para $targetUrl")
+            Log.i(TAG, "swapArgvToInfoCache: usando dump local")
             return out
         }
         return null
@@ -537,15 +505,17 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
             invoke.reject("argv ou processId inválidos")
             return
         }
-        downloadExecutor.execute cmd@{
-            ensureInitialized()
-            YtDlpFast.prepare(activity.applicationContext)
-            ensureNotificationPermission()
-            val startMs = System.currentTimeMillis()
-            // Todos os destinos vistos (download + pós-processamento): o último
-            // pode ser um intermediário já apagado (ex. .webm após extrair o
-            // .mp3) — na conclusão procura-se o mais recente EXISTENTE.
-            val seen = mutableListOf<String>()
+        val forbiddenFlags = setOf(
+            "--exec", "--exec-before-download", "--config-location", "--config-locations",
+            "--batch-file", "--cookies-from-browser", "--plugin-dirs"
+        )
+        if (args.argv.any { a -> forbiddenFlags.any { f -> a == f || a.startsWith("$f=") } }) {
+            invoke.reject("Parâmetro não permitido")
+            return
+        }
+        downloads.submit(args.processId, { invoke.reject(it) }, { finishedJobs.remove(args.processId) }) { job ->
+            val output = MediaOutput(downloadRoot(), args.processId)
+            var finalFile: File? = null
             var lastPercent = -1
             var processingSent = false
             // Throttle de eventos de progresso: até 2 eventos/s para manter
@@ -554,32 +524,39 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
             // Sinais de atividade (fragmentos, retries, avisos) durante operações sem percentual direto.
             var lastActivityMs = 0L
             // Caminho único de ingestão (snapshot p/ poll + emit throttled):
-            // linha parseada e % da lib convergem aqui, sem divergir.
+            // linha parseada tem prioridade sobre % da lib para não roubar o throttle.
             fun ingestProgress(p: YtDlpParsing.MobileProgress) {
+                // Evita cravar 100% falso antes do término real (ex.: 1ª faixa de vídeo
+                // antes do áudio ou antes da publicação em Downloads).
+                val clampedPct = p.percent.coerceIn(0.0, 99.0)
+                val normalized = if (clampedPct != p.percent) p.copy(percent = clampedPct) else p
                 // Snapshot p/ `jobProgress` (poll do engine): guarda TODA
                 // atualização, sem o teto de 500ms do emit.
-                lastProgress[args.processId] = p
+                job.progress = normalized
+                val pctInt = normalized.percent.toInt()
                 val nowMs = System.currentTimeMillis()
-                if (p.percent.toInt() != lastPercent && (lastPercent == -1 || nowMs - lastEmitMs >= 500)) {
-                    lastPercent = p.percent.toInt()
+                // Reinício de faixa (ex.: vídeo 99% -> áudio 0%) fura o throttle para não travar no fim.
+                val trackRestarted = lastPercent >= 90 && pctInt < 20
+                if (trackRestarted || (pctInt != lastPercent && (lastPercent == -1 || nowMs - lastEmitMs >= 500))) {
+                    lastPercent = pctInt
                     lastEmitMs = nowMs
-                    emitOnUi("yt-dlp-progress") {
+                    emitOnUi("yt-dlp-progress", job) {
                         put("id", args.processId)
                         put("type", "progress")
-                        put("percent", p.percent)
-                        put("speed", p.speed)
-                        put("eta", p.eta)
-                        put("downloaded", p.downloaded)
-                        put("total", p.total)
+                        put("percent", normalized.percent)
+                        put("speed", normalized.speed)
+                        put("eta", normalized.eta)
+                        put("downloaded", normalized.downloaded)
+                        put("total", normalized.total)
                     }
-                    notifications.showDlProgress(args.processId, args.title, p.percent.toInt())
+                    notifications.showDlProgress(args.processId, args.title, pctInt)
                 }
             }
             fun emitActivity(kind: String, a: Int = -1, b: Int = -1, text: String? = null) {
                 val now = System.currentTimeMillis()
                 if (now - lastActivityMs < 3_000) return
                 lastActivityMs = now
-                emitOnUi("yt-dlp-progress") {
+                emitOnUi("yt-dlp-progress", job) {
                     put("id", args.processId)
                     put("type", "activity")
                     put("kind", kind)
@@ -606,159 +583,123 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                     out
                 } else rawArgv
                 val request = YoutubeDLRequest(emptyList<String>())
-                request.addCommands(argv)
-                return YoutubeDL.getInstance().execute(request, args.processId) { libProgress, _, line ->
-                    // A lib calcula % sozinha (fragmentos HLS, total
-                    // desconhecido): cobre linhas que o parse não entende.
-                    // Fora de 0..100 (NaN cai aqui) = indeterminado, ignora.
-                    if (libProgress >= 0f && libProgress <= 100f) {
-                        val prev = lastProgress[args.processId]
-                        ingestProgress(YtDlpParsing.MobileProgress(
-                            libProgress.toDouble(), prev?.speed ?: 0.0, prev?.eta ?: 0.0,
-                            prev?.downloaded ?: 0L, prev?.total ?: 0L))
-                    }
-                    YtDlpParsing.parseDestination(line)?.let {
-                        seen.add(it)
-                        lastPaths[args.processId] = it
-                    }
-                    // Pós-processamento (ffmpeg embarcado: extração MP3, merge,
-                    // embed) não imprime % — sem este evento a UI congela em
-                    // 100% sem explicação (o DownloadEngine já trata `processing`).
-                    if (!processingSent && YtDlpParsing.isPostProcessorLine(line)) {
-                        processingSent = true
-                        processingJobs[args.processId] = true
-                        emitOnUi("yt-dlp-progress") {
-                            put("id", args.processId)
-                            put("type", "processing")
+                val report = File.createTempFile("lf-final-", ".txt", activity.cacheDir)
+                try {
+                    request.addCommands(output.arguments(argv, report))
+                    return job.runNative { token ->
+                        YoutubeDL.getInstance().execute(request, token) progress@{ libProgress, _, line ->
+                            if (job.cancelled || job.nativeId != token) return@progress
+                            // Pós-processamento (ffmpeg embarcado: extração MP3, merge,
+                            // embed) não imprime % — sem este evento a UI congela sem
+                            // explicação (o DownloadEngine já trata `processing`).
+                            if (!processingSent && YtDlpParsing.isPostProcessorLine(line)) {
+                                processingSent = true
+                                job.processing = true
+                                emitOnUi("yt-dlp-progress", job) {
+                                    put("id", args.processId)
+                                    put("type", "processing")
+                                }
+                                notifications.showDlProcessing(args.processId, args.title)
+                            }
+                            val parsed = YtDlpParsing.parseProgress(line)
+                            if (parsed != null) {
+                                ingestProgress(parsed)
+                            } else {
+                                // Fallback da lib só quando a linha não trouxe % próprio e ainda não bateu 100%.
+                                if (libProgress >= 0f && libProgress < 100f) {
+                                    val prev = job.progress
+                                    ingestProgress(YtDlpParsing.MobileProgress(
+                                        libProgress.toDouble(), prev?.speed ?: 0.0, prev?.eta ?: 0.0,
+                                        prev?.downloaded ?: 0L, prev?.total ?: 0L))
+                                }
+                                YtDlpParsing.parseActivity(line)?.let { a ->
+                                    when (a) {
+                                        is YtDlpParsing.ActivitySignal.Fragment -> emitActivity("fragment", a.current, a.total)
+                                        is YtDlpParsing.ActivitySignal.Retry -> emitActivity("retry")
+                                        is YtDlpParsing.ActivitySignal.Line -> emitActivity("line", text = a.text)
+                                    }
+                                }
+                            }
                         }
-                        notifications.showDlProcessing(args.processId, args.title)
-                    }
-                    YtDlpParsing.parseProgress(line)?.let { p ->
-                        ingestProgress(p)
-                    } ?: YtDlpParsing.parseActivity(line)?.let { a ->
-                        // Linha sem % mas com informação (fragmento/retry/aviso).
-                        when (a) {
-                            is YtDlpParsing.ActivitySignal.Fragment -> emitActivity("fragment", a.current, a.total)
-                            is YtDlpParsing.ActivitySignal.Retry -> emitActivity("retry")
-                            is YtDlpParsing.ActivitySignal.Line -> emitActivity("line", text = a.text)
-                        }
-                    }
+                    }.also { if (it.exitCode == 0) finalFile = output.finalFile(report) }
+                } finally {
+                    report.delete()
                 }
             }
             try {
-                activeJobs[args.processId] = startMs
-                // Retry reusa o id: limpa desfecho da tentativa anterior para
-                // um `finished` velho nunca reconciliar a nova execução.
-                finishedJobs.remove(args.processId)
-                lastProgress.remove(args.processId)
-                processingJobs.remove(args.processId)
-                // Início acelerado: dump em cache da MESMA URL (probe recente)
-                // troca a extração por `--load-info-json`. Falhou (cache vencido,
-                // URL assinada expirada) → reexecuta com a URL normal.
-                val cachedArgv = swapArgvToInfoCache(args.argv, args.url)
-                var cachedResp: YoutubeDLResponse? = null
-                if (cachedArgv != null) {
-                    Log.i(TAG, "execute ${args.processId}: usando info-cache (sem re-extração)")
-                    // A lib lança YoutubeDLException em exit != 0 (não retorna
-                    // response com exitCode): captura para o fallback real à URL.
-                    cachedResp = try {
-                        runArgv(cachedArgv)
-                    } catch (e: YoutubeDLException) {
-                        Log.i(TAG, "execute ${args.processId}: info-cache falhou (${(e.message ?: "").take(160)}); repetindo com URL")
-                        null
-                    }
-                    if (cachedResp != null && cachedResp.exitCode != 0) {
-                        Log.i(TAG, "execute ${args.processId}: info-cache retornou exit=${cachedResp.exitCode}; repetindo com URL")
-                        cachedResp = null
-                    }
-                }
-                // Só falha da rodada cacheada religa a extração pela URL: sem
-                // retry em "ok sem arquivo", que poderia renomear um `.part`
-                // pela metade como concluído.
-                val response = cachedResp ?: run {
-                    if (cachedArgv != null) activeJobs[args.processId] = System.currentTimeMillis()
-                    runArgv(args.argv)
-                }
-                if (response.exitCode != 0) {
-                    val msg = YtDlpParsing.cleanError(response.err.ifBlank { response.out })
-                    emitOnUi("yt-dlp-progress") {
-                        put("id", args.processId)
-                        put("type", "error")
-                        put("message", msg)
-                    }
-                    notifications.showDlError(args.processId, args.title, msg)
-                    rememberFinished(args.processId, FinishedJob(false, null, 0, msg, System.currentTimeMillis()))
-                    invoke.reject(msg)
-                    return@cmd
-                }
-                val finalPath = seen.asReversed().firstOrNull { File(it).exists() }
-                    ?: appFiles.newestFile(lastPaths[args.processId])
-                    // Último recurso (só quando nada foi visto): o arquivo pode
-                    // pousar no disco depois das callbacks (conversão ffmpeg
-                    // lenta em aparelho fraco). Poll curto (5s): cada segundo
-                    // aqui é uma thread do pool bloqueada.
-                    ?: YtDlpParsing.waitForRecentFile(YtDlpParsing.outputDirFromArgv(args.argv), startMs, 5_000)
-                lastPaths.remove(args.processId)
-                if (finalPath == null) {
-                    // Diagnóstico: destinos vistos + conteúdo da pasta + cauda
-                    // do stdout/stderr (ex. pós-processador falhou?).
+                ensureInitialized()
+                YtDlpFast.prepare(activity.applicationContext)
+                ensureNotificationPermission()
+                job.checkActive()
+                val retries = DownloadRetries(args.retryWithoutSubs, args.fallbackFormat)
+                val cached = swapArgvToInfoCache(args.argv, args.url)
+                retries.run(args.argv, cached, job::checkActive) { argv ->
+                    job.processing = false
+                    job.progress = null
+                    processingSent = false
+                    lastPercent = -1
                     try {
-                        val dbgDir = activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-                        val files = dbgDir?.listFiles()?.map { it.name + ":" + it.length() }?.take(20)
-                        Log.w(TAG, "execute ${args.processId} sem arquivo: seen=$seen dir=${dbgDir?.absolutePath} files=$files")
-                        Log.w(TAG, "execute ${args.processId} out-tail=${response.out.takeLast(600)}")
-                        Log.w(TAG, "execute ${args.processId} err-tail=${response.err.takeLast(600)}")
-                    } catch (_: Exception) { /* diagnóstico best-effort */ }
-                    val msg = "download concluído sem arquivo final"
-                    emitOnUi("yt-dlp-progress") {
-                        put("id", args.processId)
-                        put("type", "error")
-                        put("message", msg)
+                        val response = runArgv(argv)
+                        if (response.exitCode == 0) null else response.err.ifBlank { response.out }
+                    } catch (e: YoutubeDLException) {
+                        e.message ?: "Falha no download"
                     }
-                    rememberFinished(args.processId, FinishedJob(false, null, 0, msg, System.currentTimeMillis()))
-                    invoke.reject(msg)
-                    return@cmd
                 }
-                val size = File(finalPath).length()
-                Log.i(TAG, "execute ${args.processId} ok: $finalPath ($size)")
+                job.checkActive()
+                val file = finalFile ?: error("download concluído sem arquivo final identificado")
+                val finalPath = file.absolutePath
+                val size = file.length()
                 // Pasta privada do app é invisível (Files/Downloads, players):
                 // publica cópia na coleção pública p/ o usuário achar o arquivo.
                 // Best-effort: nunca falha o download se a publicação falhar.
-                val publicUri = appFiles.publishToPublicDownloads(File(finalPath), args.publicSubdir)
-                val filtersNote = if (args.warnFilters)
-                    "Filtros de áudio/vídeo indisponíveis no mobile — arquivo salvo sem normalização/nitidez."
-                else null
-                emitOnUi("yt-dlp-progress") {
+                // Sinaliza cópia/publicação em Downloads públicos para card e notificação
+                // ficarem sincronizados até o arquivo realmente aparecer no aparelho.
+                if (!processingSent) {
+                    processingSent = true
+                    job.processing = true
+                    emitOnUi("yt-dlp-progress", job) {
+                        put("id", args.processId)
+                        put("type", "processing")
+                    }
+                    notifications.showDlProcessing(args.processId, args.title)
+                }
+                val publicUri = appFiles.publishToPublicDownloads(file, args.publicSubdir) { job.cancelled }
+                val warning = listOfNotNull(
+                    if (retries.droppedSubs) "O arquivo foi salvo sem legendas porque não foi possível baixá-las." else null,
+                    if (args.warnFilters) "Filtros de áudio/vídeo indisponíveis no mobile — arquivo salvo sem normalização/nitidez." else null
+                ).joinToString(" ").ifEmpty { null }
+                job.finish {
+                    rememberFinished(args.processId, FinishedJob(true, finalPath, size, null, System.currentTimeMillis(), warning, publicUri))
+                }
+                emitOnUi("yt-dlp-progress", job) {
                     put("id", args.processId)
                     put("type", "complete")
                     put("filePath", finalPath)
                     put("size", size)
                     if (publicUri != null) put("publicUri", publicUri)
-                    if (filtersNote != null) put("subWarning", filtersNote)
+                    if (warning != null) put("subWarning", warning)
                 }
                 notifications.showDlComplete(args.processId, args.title, File(finalPath))
-                rememberFinished(args.processId, FinishedJob(true, finalPath, size, null, System.currentTimeMillis()))
                 invoke.resolve(JSObject().apply {
                     put("filePath", finalPath)
                     put("size", size)
                     if (publicUri != null) put("publicUri", publicUri)
-                    if (filtersNote != null) put("subWarning", filtersNote)
+                    if (warning != null) put("subWarning", warning)
                 })
             } catch (e: Exception) {
-                Log.e(TAG, "execute ${args.processId} falhou", e)
-                val msg = (e.message ?: "Falha no download").take(500)
-                emitOnUi("yt-dlp-progress") {
+                val msg = YtDlpParsing.cleanError(e.message ?: "Falha no download")
+                job.finish {
+                    rememberFinished(args.processId, FinishedJob(false, null, 0, msg, System.currentTimeMillis()))
+                }
+                emitOnUi("yt-dlp-progress", job) {
                     put("id", args.processId)
                     put("type", "error")
                     put("message", msg)
                 }
                 notifications.showDlError(args.processId, args.title, msg)
-                rememberFinished(args.processId, FinishedJob(false, null, 0, msg, System.currentTimeMillis()))
                 invoke.reject(msg)
             } finally {
-                activeJobs.remove(args.processId)
-                lastProgress.remove(args.processId)
-                processingJobs.remove(args.processId)
+                if (job.cleanup) runCatching { output.cleanupParts() }
             }
         }
     }
@@ -767,13 +708,11 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
     fun cancel(invoke: Invoke) {
         val args = invoke.parseArgs(CancelArgs::class.java)
         try {
-            val killed = YoutubeDL.getInstance().destroyProcessById(args.id)
-            if (args.cleanup) {
-                lastPaths.remove(args.id)?.let { YtDlpParsing.removeTempVariants(File(it)) }
-                notifications.cancelDlNotification(args.id)
-            } else {
-                lastPaths.remove(args.id)
-                notifications.showDlPaused(args.id, args.title)
+            val search = searches.cancel(args.id, false)
+            val killed = search || downloads.cancel(args.id, args.cleanup)
+            if (!search && killed && !args.id.startsWith("search-")) {
+                if (args.cleanup) notifications.cancelDlNotification(args.id)
+                else notifications.showDlPaused(args.id, args.title)
             }
             invoke.resolve(JSObject().apply { put("success", killed) })
         } catch (e: Exception) {
@@ -781,7 +720,28 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    // ---- jobState: reconciliação pós-background (ver activeJobs acima) ----
+    // Também atende pausados de uma sessão anterior, sem processo nativo.
+    @Command
+    fun cleanupParts(invoke: Invoke) {
+        val id = invoke.parseArgs(CancelArgs::class.java).id
+        if (id.isBlank()) {
+            invoke.reject("ID vazio")
+            return
+        }
+        cleanupPool.execute {
+            try {
+                downloads.whileIdle(id) {
+                    MediaOutput(downloadRoot(), id).cleanupParts()
+                    notifications.cancelDlNotification(id)
+                }
+                invoke.resolve(JSObject().apply { put("success", true) })
+            } catch (_: Exception) {
+                invoke.reject("Não foi possível limpar os parciais")
+            }
+        }
+    }
+
+    // ---- jobState: reconciliação pós-background ----
     @Command
     fun jobState(invoke: Invoke) {
         try {
@@ -792,15 +752,19 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                 return
             }
             val res = JSObject()
-            val fin = finishedJobs[id]
+            val (running, fin) = synchronized(downloads) {
+                (downloads.active(id) != null) to finishedJobs[id]
+            }
             when {
-                activeJobs.containsKey(id) -> res.put("state", "running")
+                running -> res.put("state", "running")
                 fin != null -> {
                     res.put("state", "finished")
                     res.put("ok", fin.ok)
                     if (fin.filePath != null) res.put("filePath", fin.filePath)
                     res.put("size", fin.size)
                     if (fin.error != null) res.put("error", fin.error)
+                    if (fin.subWarning != null) res.put("subWarning", fin.subWarning)
+                    if (fin.publicUri != null) res.put("publicUri", fin.publicUri)
                 }
                 else -> res.put("state", "unknown")
             }
@@ -810,7 +774,7 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    // ---- jobProgress: snapshot p/ poll do engine (ver lastProgress) ----
+    // ---- jobProgress: snapshot p/ poll do engine ----
     // Retorna o último progresso parseado do job ATIVO. Job sumiu (concluiu,
     // falhou, cancelou) = active:false e o engine reconcilia via `jobState`.
     @Command
@@ -823,17 +787,19 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                 return
             }
             val res = JSObject()
-            val p = if (activeJobs.containsKey(id)) lastProgress[id] else null
-            if (p == null) {
+            val job = downloads.active(id)
+            val p = job?.progress
+            if (job == null) {
                 res.put("active", false)
             } else {
                 res.put("active", true)
+                if (job.processing) res.put("processing", true)
+                if (p == null) return invoke.resolve(res)
                 res.put("percent", p.percent)
                 res.put("speed", p.speed)
                 res.put("eta", p.eta)
                 res.put("downloaded", p.downloaded)
                 res.put("total", p.total)
-                if (processingJobs[id] == true) res.put("processing", true)
             }
             invoke.resolve(res)
         } catch (e: Exception) {
@@ -923,11 +889,13 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
             invoke.reject("URL ou nome de APK inválidos")
             return
         }
-        // Allowlist: update só via HTTPS do GitHub (pós-XSS não desvia p/ APK alheio).
+        // Allowlist estrita: só releases oficiais do LinkFetcher (ou CDN de assets do GitHub).
         val updateUri = android.net.Uri.parse(args.url)
         val updateHost = (updateUri.host ?: "").lowercase()
-        val updateHostOk = updateHost == "github.com" || updateHost.endsWith(".github.com") ||
-            updateHost == "objects.githubusercontent.com" || updateHost == "release-assets.githubusercontent.com"
+        val updatePath = updateUri.path ?: ""
+        val updateHostOk = (updateHost == "github.com" && updatePath.startsWith("/4i20nataN/LinkFetcher/releases/download/")) ||
+            updateHost == "objects.githubusercontent.com" ||
+            updateHost == "release-assets.githubusercontent.com"
         if (updateUri.scheme?.lowercase() != "https" || !updateHostOk) {
             invoke.reject("URL de atualização não confiável")
             return
@@ -953,13 +921,16 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
         try {
             val dm = activity.getSystemService(android.app.DownloadManager::class.java)
                 ?: return invoke.reject("DownloadManager indisponível")
+            val updateDir = File(activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: activity.filesDir, "updates").apply { mkdirs() }
+            val destFile = File(updateDir, fileName)
+            if (destFile.exists()) destFile.delete()
             val req = android.app.DownloadManager.Request(android.net.Uri.parse(args.url))
                 .setTitle("LinkFetcher $fileName")
                 .setDescription("Baixando atualização…")
                 .setNotificationVisibility(
                     android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
                 )
-                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "LinkFetcher/$fileName")
+                .setDestinationUri(android.net.Uri.fromFile(destFile))
                 .setMimeType("application/vnd.android.package-archive")
                 .setAllowedOverRoaming(false)
             val id = dm.enqueue(req)
@@ -967,7 +938,7 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
             Log.i(TAG, "update download enfileirado: $fileName (id=$id)")
             invoke.resolve(JSObject().apply { put("downloadId", id) })
         } catch (e: Exception) {
-            Log.e(TAG, "updateDownload falhou", e)
+            Log.e(TAG, "updateDownload falhou: ${e.javaClass.simpleName}")
             invoke.reject(e.message ?: "Falha ao baixar atualização")
         }
     }
@@ -993,12 +964,20 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                     return
                 }
             }
-            val file = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                "LinkFetcher/$fileName"
-            )
+            val updateDir = File(activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: activity.filesDir, "updates")
+            val file = File(updateDir, fileName)
             if (!file.exists()) {
-                Log.w(TAG, "update APK não encontrado: ${file.absolutePath}")
+                Log.w(TAG, "update APK não encontrado")
+                return
+            }
+            if (!verifyApkSignatureMatchesSelf(file)) {
+                Log.e(TAG, "update APK rejeitado: assinatura não confere")
+                file.delete()
+                emitOnUi("lf-update-complete") {
+                    put("fileName", fileName)
+                    put("ok", false)
+                    put("error", "assinatura do APK inválido ou não confere com este app")
+                }
                 return
             }
             val uri = FileProvider.getUriForFile(
@@ -1017,7 +996,7 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                 put("ok", true)
             }
         } catch (e: Exception) {
-            Log.e(TAG, "instalação do update falhou: $fileName", e)
+            Log.e(TAG, "instalação do update falhou: $fileName: ${e.javaClass.simpleName}")
             emitOnUi("lf-update-complete") {
                 put("fileName", fileName)
                 put("ok", false)
@@ -1026,14 +1005,58 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    private fun verifyApkSignatureMatchesSelf(apkFile: File): Boolean {
+        return try {
+            val pm = activity.packageManager
+            val sha256 = { bytes: ByteArray ->
+                java.security.MessageDigest.getInstance("SHA-256").digest(bytes).toList()
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                val selfInfo = pm.getPackageInfo(
+                    activity.packageName,
+                    android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+                )
+                val pkgInfo = pm.getPackageArchiveInfo(
+                    apkFile.absolutePath,
+                    android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+                ) ?: return false
+                val selfSigs = selfInfo.signingInfo?.apkContentsSigners?.map { sha256(it.toByteArray()) }?.toSet()
+                    ?: return false
+                val apkSigs = pkgInfo.signingInfo?.apkContentsSigners?.map { sha256(it.toByteArray()) }?.toSet()
+                    ?: return false
+                selfSigs.isNotEmpty() && selfSigs.intersect(apkSigs).isNotEmpty()
+            } else {
+                @Suppress("DEPRECATION")
+                val selfInfo = pm.getPackageInfo(
+                    activity.packageName,
+                    android.content.pm.PackageManager.GET_SIGNATURES
+                )
+                @Suppress("DEPRECATION")
+                val pkgInfo = pm.getPackageArchiveInfo(
+                    apkFile.absolutePath,
+                    android.content.pm.PackageManager.GET_SIGNATURES
+                ) ?: return false
+                @Suppress("DEPRECATION")
+                val selfSigs = selfInfo.signatures?.map { sha256(it.toByteArray()) }?.toSet() ?: return false
+                @Suppress("DEPRECATION")
+                val apkSigs = pkgInfo.signatures?.map { sha256(it.toByteArray()) }?.toSet() ?: return false
+                selfSigs.isNotEmpty() && selfSigs.intersect(apkSigs).isNotEmpty()
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "verifyApkSignatureMatchesSelf erro: ${e.javaClass.simpleName}")
+            false
+        }
+    }
+
     // ---- arquivos ----
 
+
+    private fun downloadRoot() = activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: activity.filesDir
 
     @Command
     fun getDownloadsDir(invoke: Invoke) {
         try {
-            val dir = activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-                ?: activity.filesDir
+            val dir = downloadRoot()
             if (!dir.exists()) dir.mkdirs()
             invoke.resolve(JSObject().apply { put("dir", dir.absolutePath) })
         } catch (e: Exception) {
@@ -1049,7 +1072,7 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
             val args = invoke.parseArgs(OpenArgs::class.java)
             val file = appFiles.jailedAppFile(args.path)
             if (file == null) {
-                Log.e(TAG, "publishFile: fora da pasta do app: ${args.path}")
+                Log.e(TAG, "publishFile: fora da pasta do app")
                 invoke.reject("arquivo fora da pasta do app")
                 return
             }
@@ -1057,15 +1080,15 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
                 invoke.reject("arquivo não encontrado")
                 return
             }
-            val uri = appFiles.publishToPublicDownloads(file, null)
+            val uri = appFiles.publishToPublicDownloads(file, args.subdir)
             if (uri == null) {
                 invoke.reject("falha ao publicar em Downloads")
                 return
             }
-            Log.i(TAG, "publishFile ok: ${file.name} -> $uri")
+            Log.i(TAG, "publishFile ok")
             invoke.resolve(JSObject().apply { put("uri", uri) })
         } catch (e: Exception) {
-            Log.e(TAG, "publishFile falhou", e)
+            Log.e(TAG, "publishFile falhou: ${e.javaClass.simpleName}")
             invoke.reject(e.message ?: "Falha ao publicar arquivo")
         }
     }
@@ -1075,12 +1098,12 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(OpenArgs::class.java)
         val file = appFiles.jailedAppFile(args.path)
         if (file == null) {
-            Log.e(TAG, "openFile: fora da pasta do app: ${args.path}")
+            Log.e(TAG, "openFile: fora da pasta do app")
             invoke.reject("arquivo fora da pasta do app")
             return
         }
         if (!file.exists()) {
-            Log.e(TAG, "openFile: não existe: ${args.path}")
+            Log.e(TAG, "openFile: não existe")
             invoke.reject("arquivo não encontrado")
             return
         }
@@ -1097,15 +1120,15 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
             // Sem app tratador o chooser lança: vira reject com mensagem real
             // (o frontend exibe no toast) em vez de silêncio.
             if (intent.resolveActivity(activity.packageManager) == null) {
-                Log.e(TAG, "openFile: sem app para $mime (${file.name})")
+                Log.e(TAG, "openFile: sem app para $mime")
                 invoke.reject("Nenhum app para abrir .$mime")
                 return
             }
             activity.startActivity(Intent.createChooser(intent, file.name))
-            Log.i(TAG, "openFile ok: ${file.absolutePath} ($mime)")
+            Log.i(TAG, "openFile ok ($mime)")
             invoke.resolve(JSObject())
         } catch (e: Exception) {
-            Log.e(TAG, "openFile falhou: ${file.absolutePath}", e)
+            Log.e(TAG, "openFile falhou: ${e.javaClass.simpleName}")
             invoke.reject(e.message ?: "Nenhum app para abrir o arquivo")
         }
     }

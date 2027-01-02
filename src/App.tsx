@@ -10,7 +10,7 @@ import { notifyAppReady } from './bootSplash';
 import { setupKeyboardScroll } from './core/a11y/keyboardScroll';
 import { LazyMotionProvider } from './animation/LazyMotionProvider';
 import { CSSPageTransition } from './animation/CSSPageTransition';
-import { isAndroid } from './core/ytdlp/YtDlpAdapter';
+import { isAndroid } from './core/platform';
 import { WindowTitlebar } from './components/WindowTitlebar';
 const Sidebar = React.lazy(() => import('./components/Sidebar').then(m => ({ default: m.Sidebar })));
 const LinkAnalyzer = React.lazy(() => import('./features/analyzer/LinkAnalyzer').then(m => ({ default: m.LinkAnalyzer })));

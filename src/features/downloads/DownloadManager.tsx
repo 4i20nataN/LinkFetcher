@@ -41,29 +41,17 @@ export const DownloadManager: React.FC = () => {
   }, []);
 
   const handlePauseAll = () => {
-    downloads.forEach(d => {
-      if (d.status === 'downloading') {
-        DownloadEngine.pauseDownload(d.id);
-      }
-    });
+    DownloadEngine.pauseAll();
     showToast(settings.language === 'en' ? 'All active downloads paused' : 'Todos os downloads ativos foram pausados');
   };
 
   const handleResumeAll = () => {
-    downloads.forEach(d => {
-      if (['paused', 'failed', 'cancelled'].includes(d.status)) {
-        DownloadEngine.resumeDownload(d.id);
-      }
-    });
+    DownloadEngine.resumeAll();
     showToast(settings.language === 'en' ? 'Download queue resumed' : 'Fila de downloads retomada');
   };
 
   const handleCancelAll = () => {
-    downloads.forEach(d => {
-      if (['queued', 'downloading', 'paused'].includes(d.status)) {
-        DownloadEngine.cancelDownload(d.id);
-      }
-    });
+    DownloadEngine.cancelAll();
     showToast(settings.language === 'en' ? 'Download queue cancelled' : 'Fila de downloads cancelada');
   };
 
@@ -134,6 +122,14 @@ export const DownloadManager: React.FC = () => {
       showToast(settings.language === 'en' ? 'Open not available in this environment.' : 'Abertura indisponível neste ambiente.');
       return;
     }
+    const isAndroid = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
+    if (isAndroid && !item.filePath) {
+      const sub = settings.mobilePublicSubdir ?? 'LinkFetcher';
+      showToast(settings.language === 'en'
+        ? `File path unavailable. Check Downloads${sub ? `/${sub}` : ''} in your Files app.`
+        : `Caminho do arquivo indisponível. Verifique Downloads${sub ? `/${sub}` : ''} no app Arquivos.`);
+      return;
+    }
     const target = item.filePath || settings.defaultDir || await window.electron.invoke('shell:getDownloadsPath');
     if (target) {
       window.electron.invoke('shell:openPath', target).catch((err: any) => {
@@ -151,6 +147,15 @@ export const DownloadManager: React.FC = () => {
   const overallProgress = downloadingOrQueued.length > 0 
     ? Math.floor(downloadingOrQueued.reduce((sum, d) => sum + d.progress, 0) / downloadingOrQueued.length)
     : 0;
+
+  const mediaCounts = useMemo(() => {
+    const counts: Record<string, number> = { all: downloads.length, audio: 0, video: 0, image: 0, playlist: 0 };
+    for (const d of downloads) {
+      const k = getMediaType(d);
+      counts[k] = (counts[k] || 0) + 1;
+    }
+    return counts;
+  }, [downloads]);
 
   const filteredDownloads = useMemo(() => downloads.filter(item => {
     if (mediaFilter !== 'all') {
@@ -203,7 +208,7 @@ export const DownloadManager: React.FC = () => {
         </p>
       </div>
 
-      {downloadingOrQueued.length > 0 && (
+      {(downloadingOrQueued.length > 0 || downloads.some(d => d.status === 'paused')) && (
         <AnimatedCard
           variant={fadeIn}
           className="p-5 rounded-2xl glass-card shadow-lg grid grid-cols-1 md:grid-cols-3 gap-6 items-center"
@@ -287,9 +292,7 @@ export const DownloadManager: React.FC = () => {
             { id: 'playlist', label: 'Playlists', icon: '📋' },
           ].map((tab) => {
             const isActive = mediaFilter === tab.id;
-            const count = tab.id === 'all'
-              ? downloads.length
-              : downloads.filter(d => getMediaType(d) === tab.id).length;
+            const count = mediaCounts[tab.id as keyof typeof mediaCounts];
             return (
               <button
                 key={tab.id}

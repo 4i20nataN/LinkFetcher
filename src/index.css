@@ -1061,7 +1061,7 @@ input[type="checkbox"] {
 
 /* Sem backdrop-blur no full: no WebKitGTK por software cada scroll repinta
    tudo atrás do vidro. Painéis usam opacidade alta em vez de desfoque.
-   Inclui glass-*/lf-surface-* (backdrop-filter próprio, não pego pelo
+   Inclui as classes glass e lf-surface (backdrop-filter próprio, não pego pelo
    [class*="backdrop-blur"]) — o visual vira sólido, sem custo de blend. */
 .full-noblur [class*="backdrop-blur"],
 .full-noblur .glass-card,

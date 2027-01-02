@@ -1,7 +1,7 @@
 // Álbum de playlist na aba Playlists: um card por playlist (capa, nome,
 // nº de faixas, tamanho total, progresso médio), expansível p/ as faixas.
 // Faixas reaproveitam o DownloadCard — zero duplicação de ações.
-import React from 'react';
+import React, { useState } from 'react';
 import type { DownloadItem, AppSettings } from '../../../types';
 import { useTranslation } from '../../../core/i18n';
 import { getAccentTextClass } from '../../../components/ThemeWrapper';
@@ -65,6 +65,10 @@ export const PlaylistAlbumCard = React.memo(function PlaylistAlbumCard({
   const allDone = total > 0 && done === total;
   const cover = items.find((i) => i.thumbnailUrl)?.thumbnailUrl;
   const isEn = settings.language === 'en';
+  const TRACK_PAGE = 40;
+  const [visibleTracks, setVisibleTracks] = useState(TRACK_PAGE);
+  const shownItems = expanded ? items.slice(0, visibleTracks) : [];
+  const remainingTracks = items.length - shownItems.length;
 
   return (
     <AnimatedCard
@@ -125,7 +129,7 @@ export const PlaylistAlbumCard = React.memo(function PlaylistAlbumCard({
       {expanded && (
         <div className="px-3 pb-3 pt-1 space-y-2.5 border-t lf-border">
           <AnimatedList initial={false}>
-            {items.map((item) => (
+            {shownItems.map((item) => (
               <DownloadCard
                 key={item.id}
                 item={item}
@@ -143,6 +147,16 @@ export const PlaylistAlbumCard = React.memo(function PlaylistAlbumCard({
               />
             ))}
           </AnimatedList>
+          {remainingTracks > 0 && (
+            <button
+              onClick={() => setVisibleTracks((n) => n + TRACK_PAGE)}
+              className="w-full py-2 rounded-lg lf-surface hover:bg-white/10 text-xs font-semibold lf-text-secondary hover:text-white transition-colors"
+            >
+              {isEn
+                ? `Show ${Math.min(TRACK_PAGE, remainingTracks)} more (${remainingTracks} remaining)`
+                : `Mostrar mais ${Math.min(TRACK_PAGE, remainingTracks)} (${remainingTracks} restantes)`}
+            </button>
+          )}
         </div>
       )}
     </AnimatedCard>

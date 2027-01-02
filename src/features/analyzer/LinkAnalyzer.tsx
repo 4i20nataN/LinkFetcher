@@ -23,6 +23,7 @@ import { AnalyzeForm } from './AnalyzeForm';
 import { PlaylistCard } from './PlaylistCard';
 import { ProBulkModal } from './ProBulkModal';
 import { MediaResultCard } from './MediaResultCard';
+import { AnalyzeLoader } from './AnalyzeLoader';
 
 
 
@@ -319,7 +320,12 @@ export const LinkAnalyzer: React.FC = () => {
         filename = `${safeTitle}.txt`;
       }
       if (window.electron) {
-        window.electron.invoke('save-description', { filename, content });
+        window.electron.invoke('save-description', {
+          filename,
+          content,
+          outputDir: settings.defaultDir || undefined,
+          publicSubdir: settings.mobilePublicSubdir ?? 'LinkFetcher',
+        }).catch(() => {});
       } else {
         const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
         const a = document.createElement('a');
@@ -537,26 +543,33 @@ export const LinkAnalyzer: React.FC = () => {
             outExt = realExt;
           }
         }
-        const { writeFile } = await import('@tauri-apps/plugin-fs');
-        const { join } = await import('@tauri-apps/api/path');
-        let dir = settings.defaultDir || '';
-        if (!dir) {
-          try {
-            dir = await invoke<string>('fs_get_downloads_path');
-          } catch { dir = ''; }
-        }
-        if (!dir) throw new Error('nodir');
+        const toBase64 = (bytes: Uint8Array) => {
+          let bin = '';
+          const CHUNK = 0x8000;
+          for (let i = 0; i < bytes.length; i += CHUNK) {
+            bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK) as unknown as number[]);
+          }
+          return btoa(bin);
+        };
         const filename = `${titleBase}_capa.${outExt}`;
-        const filePath = await join(dir, filename);
+        let saved: { filePath: string; publicUri?: string; size: number; ext: string };
         try {
-          await writeFile(filePath, outBytes);
+          saved = await invoke<{ filePath: string; publicUri?: string; size: number; ext: string }>(
+            'fs_save_cover',
+            {
+              filename,
+              dataBase64: outExt === realExt ? fetched.data : toBase64(outBytes),
+              outputDir: settings.defaultDir || undefined,
+              publicSubdir: settings.mobilePublicSubdir ?? 'LinkFetcher',
+            },
+          );
         } catch {
           throw new Error('write');
         }
         DownloadEngine.registerCompletedFile({
           title: srcTitle || titleBase,
-          filePath,
-          size: outBytes.length,
+          filePath: saved.filePath,
+          size: saved.size || outBytes.length,
           platform: cover?.platform ?? mediaInfo?.platform ?? 'generic',
           url: srcThumb,
           thumbnailUrl: srcThumb,
@@ -646,31 +659,7 @@ export const LinkAnalyzer: React.FC = () => {
         </AnimatedCard>
       )}
 
-      {loading && (
-        <div className="p-4 md:p-6 rounded-2xl lf-surface-40 border lf-border animate-pulse space-y-6">
-          <div className="flex flex-col md:flex-row gap-6">
-            <div className="w-full md:w-56 h-36 lf-surface-raised rounded-xl shrink-0" />
-            <div className="flex-1 space-y-4">
-              <div className="h-4 lf-surface-raised rounded-full w-2/3" />
-              <div className="h-3 lf-surface-raised rounded-full w-1/3" />
-              <div className="grid grid-cols-2 gap-4 pt-2">
-                <div className="h-3 lf-surface-raised rounded-full w-3/4" />
-                <div className="h-3 lf-surface-raised rounded-full w-1/2" />
-                <div className="h-3 lf-surface-raised rounded-full w-2/3" />
-                <div className="h-3 lf-surface-raised rounded-full w-1/3" />
-              </div>
-            </div>
-          </div>
-          <div className="border-t lf-border pt-6 space-y-4">
-            <div className="h-4 lf-surface-raised rounded-full w-1/4" />
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-              {[1, 2, 3].map(i => (
-                <div key={i} className="h-14 lf-surface-raised rounded-xl" />
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
+      {loading && <AnalyzeLoader settings={settings} />}
 
       <PlaylistCard
         playlistLoading={playlistLoading}

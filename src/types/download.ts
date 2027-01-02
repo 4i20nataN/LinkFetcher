@@ -57,5 +57,7 @@ export interface DownloadItem {
   /** Aviso não-fatal (ex. vídeo salvo sem legendas, sidecar fora do corte). */
   subWarning?: string;
   filePath?: string;
+  /** URI pública no Android (MediaStore Downloads/<subdir>). */
+  publicUri?: string;
   finalArgs?: string[];
 }

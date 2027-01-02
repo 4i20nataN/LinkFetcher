@@ -60,35 +60,39 @@ fn id_field(flag: &str) -> Result<String, String> {
 async fn autostart_repair() -> Result<(), String> {
   #[cfg(target_os = "linux")]
   {
-    let dir = autostart_dir()
-      .ok_or_else(|| "não foi possível localizar a pasta de autostart".to_string())?;
-    if !dir.exists() {
-      std::fs::create_dir_all(&dir).map_err(|e| format!("criar {}: {}", dir.display(), e))?;
-      return Ok(());
-    }
-    if autostart_writable(&dir) {
-      return Ok(());
-    }
-    let owner = format!("{}:{}", id_field("-u")?, id_field("-g")?);
-    let out = std::process::Command::new("pkexec")
-      .arg("chown")
-      .arg("-R")
-      .arg(&owner)
-      .arg(&dir)
-      .output()
-      .map_err(|e| format!("pkexec indisponível: {}", e))?;
-    if !out.status.success() {
-      let err = String::from_utf8_lossy(&out.stderr);
-      return Err(format!(
-        "permissão necessária para ajustar {} ({})",
-        dir.display(),
-        err.trim()
-      ));
-    }
-    if autostart_writable(&dir) {
-      return Ok(());
-    }
-    Err(format!("{} ainda sem permissão de escrita", dir.display()))
+    tokio::task::spawn_blocking(|| {
+      let dir = autostart_dir()
+        .ok_or_else(|| "não foi possível localizar a pasta de autostart".to_string())?;
+      if !dir.exists() {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("criar {}: {}", dir.display(), e))?;
+        return Ok(());
+      }
+      if autostart_writable(&dir) {
+        return Ok(());
+      }
+      let owner = format!("{}:{}", id_field("-u")?, id_field("-g")?);
+      let out = std::process::Command::new("pkexec")
+        .arg("chown")
+        .arg("-R")
+        .arg(&owner)
+        .arg(&dir)
+        .output()
+        .map_err(|e| format!("pkexec indisponível: {}", e))?;
+      if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+          "permissão necessária para ajustar {} ({})",
+          dir.display(),
+          err.trim()
+        ));
+      }
+      if autostart_writable(&dir) {
+        return Ok(());
+      }
+      Err(format!("{} ainda sem permissão de escrita", dir.display()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
   }
   #[cfg(not(target_os = "linux"))]
   {
@@ -174,6 +178,7 @@ pub fn run() {
       fs::ytdlp_cancel,
       fs::ytdlp_update_download,
       fs::ytdlp_cleanup,
+      fs::ytdlp_clear_cache,
       fs::ytdlp_job_state,
       fs::ytdlp_job_progress,
       fs::fs_get_downloads_path,
@@ -182,6 +187,8 @@ pub fn run() {
       fs::fs_select_folder,
       fs::fs_save_description,
       fs::fs_fetch_cover,
+      fs::fs_save_cover,
+      fs::fs_validate_destination,
       fs::fs_elect_finished,
       autostart_repair,
     ])

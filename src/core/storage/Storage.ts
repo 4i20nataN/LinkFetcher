@@ -1,10 +1,10 @@
+import { commitChanges, exportLinksBackup, importLinksBackup, linkKeys, readSavedLinks } from './linksBackup';
 import { FavoriteItem, DownloadLaterItem, AppSettings, DEFAULT_SETTINGS, sanitizeSettings } from '../../types';
 
 export class StorageService {
   static getFavorites(): FavoriteItem[] {
     try {
-      const data = localStorage.getItem('universal_downloader_favorites');
-      return data ? JSON.parse(data) : [];
+      return readSavedLinks('favorites');
     } catch (_) {
       return [];
     }
@@ -12,15 +12,18 @@ export class StorageService {
 
   static saveFavorites(favs: FavoriteItem[]) {
     try {
-      localStorage.setItem('universal_downloader_favorites', JSON.stringify(favs));
+      localStorage.setItem(linkKeys.favorites, JSON.stringify(favs));
+      return true;
     } catch (e) {
       // Quota esgotada/modo privado: loga em vez de estourar no handler do clique.
       console.error('[Storage] saveFavorites falhou:', e);
+      return false;
     }
   }
 
   static toggleFavorite(fav: Omit<FavoriteItem, 'dateAdded'>): boolean {
-    const list = this.getFavorites();
+    let list;
+    try { list = readSavedLinks('favorites'); } catch { return false; }
     const index = list.findIndex(f => f.url === fav.url);
     let isAdded = false;
 
@@ -33,17 +36,18 @@ export class StorageService {
       });
       isAdded = true;
     }
-    this.saveFavorites(list);
-    return isAdded;
+    return this.saveFavorites(list) && isAdded;
   }
 
   static isFavorite(url: string): boolean {
-    const list = this.getFavorites();
+    let list;
+    try { list = readSavedLinks('favorites'); } catch { return false; }
     return list.some(f => f.url === url);
   }
 
   static updateFavoriteNotes(id: string, notes: string) {
-    const list = this.getFavorites();
+    let list;
+    try { list = readSavedLinks('favorites'); } catch { return false; }
     const item = list.find(f => f.id === id);
     if (item) {
       item.notes = notes;
@@ -53,8 +57,7 @@ export class StorageService {
 
   static getDownloadLater(): DownloadLaterItem[] {
     try {
-      const data = localStorage.getItem('universal_downloader_later');
-      return data ? JSON.parse(data) : [];
+      return readSavedLinks('downloadLater');
     } catch (_) {
       return [];
     }
@@ -62,15 +65,18 @@ export class StorageService {
 
   static saveDownloadLater(list: DownloadLaterItem[]) {
     try {
-      localStorage.setItem('universal_downloader_later', JSON.stringify(list));
+      localStorage.setItem(linkKeys.downloadLater, JSON.stringify(list));
+      return true;
     } catch (e) {
       // Quota esgotada/modo privado: loga em vez de estourar no handler do clique.
       console.error('[Storage] saveDownloadLater falhou:', e);
+      return false;
     }
   }
 
   static addToDownloadLater(item: Omit<DownloadLaterItem, 'dateAdded'>): boolean {
-    const list = this.getDownloadLater();
+    let list;
+    try { list = readSavedLinks('downloadLater'); } catch { return false; }
     const exists = list.some(l => l.url === item.url);
     if (exists) return false;
 
@@ -78,12 +84,12 @@ export class StorageService {
       ...item,
       dateAdded: new Date().toISOString()
     });
-    this.saveDownloadLater(list);
-    return true;
+    return this.saveDownloadLater(list);
   }
 
   static removeFromDownloadLater(url: string) {
-    const list = this.getDownloadLater();
+    let list;
+    try { list = readSavedLinks('downloadLater'); } catch { return false; }
     const filtered = list.filter(l => l.url !== url);
     this.saveDownloadLater(filtered);
   }
@@ -112,121 +118,17 @@ export class StorageService {
     }
   }
 
-  static clearCache() {
-    localStorage.removeItem('universal_downloader_later');
-  }
-
   static clearAllData() {
-    localStorage.removeItem('universal_downloader_settings');
-    localStorage.removeItem('universal_downloader_favorites');
-    localStorage.removeItem('universal_downloader_later');
-    localStorage.removeItem('universal_downloader_items');
+    // Apenas o escopo da confirmação de reset. Licença, checkout e
+    // "Baixar depois" pertencem a fluxos independentes.
+    const keys = [
+      'universal_downloader_settings', linkKeys.favorites, linkKeys.downloads,
+      linkKeys.downloads + '.bak', linkKeys.downloads + '.corrupt',
+      'universal_downloader_analyzer_state',
+    ];
+    commitChanges(keys.map(key => ({ key, before: localStorage.getItem(key), after: null })));
   }
 
-  static exportLinksBackup(): string {
-    const favorites = this.getFavorites();
-    const later = this.getDownloadLater();
-    
-    let downloads: { url: string; title: string; platform: string }[] = [];
-    try {
-      const stored = localStorage.getItem('universal_downloader_items');
-      if (stored) {
-        const items = JSON.parse(stored);
-        downloads = items
-          .filter((i: any) => i.url && i.status !== 'queued')
-          .map((i: any) => ({
-            url: i.url,
-            title: i.title || '',
-            platform: i.platform || 'generic'
-          }));
-      }
-    } catch (_) {}
-
-    const data = {
-      version: 1,
-      exportedAt: new Date().toISOString(),
-      favorites: favorites.map(f => ({ url: f.url, title: f.title, platform: f.platform })),
-      downloads: downloads,
-      downloadLater: later.map(l => ({ url: l.url, title: l.title, platform: l.platform }))
-    };
-    return JSON.stringify(data, null, 2);
-  }
-
-  static importLinksBackup(jsonStr: string): { imported: number; errors: string[] } {
-    const errors: string[] = [];
-    let imported = 0;
-
-    try {
-      const data = JSON.parse(jsonStr);
-      
-      if (Array.isArray(data.favorites)) {
-        const currentFavs = this.getFavorites();
-        const existingUrls = new Set(currentFavs.map(f => f.url));
-        
-        for (const item of data.favorites) {
-          if (item.url && !existingUrls.has(item.url)) {
-            this.toggleFavorite({
-              id: crypto.randomUUID(),
-              title: item.title || 'Imported',
-              url: item.url,
-              platform: item.platform || 'generic',
-              thumbnailUrl: ''
-            });
-            imported++;
-          }
-        }
-      }
-
-      if (Array.isArray(data.downloadLater)) {
-        for (const item of data.downloadLater) {
-          if (item.url) {
-            this.addToDownloadLater({
-              id: crypto.randomUUID(),
-              title: item.title || 'Imported',
-              url: item.url,
-              platform: item.platform || 'generic',
-              thumbnailUrl: ''
-            });
-            imported++;
-          }
-        }
-      }
-
-      if (Array.isArray(data.downloads)) {
-        try {
-          const stored = localStorage.getItem('universal_downloader_items');
-          const existingItems: any[] = stored ? JSON.parse(stored) : [];
-          const existingUrls = new Set(existingItems.map((i: any) => i.url));
-
-          for (const item of data.downloads) {
-            if (item.url && !existingUrls.has(item.url)) {
-              existingItems.push({
-                id: crypto.randomUUID(),
-                title: item.title || 'Imported',
-                url: item.url,
-                platform: item.platform || 'generic',
-                status: 'completed',
-                addedAt: new Date().toISOString(),
-                format: { id: '', ext: '', quality: '', sizeEst: '', sizeBytes: 0, codec: '', type: 'video' },
-                sizeTotal: 0,
-                sizeDownloaded: 0,
-                progress: 100,
-                speed: 0,
-                eta: 0,
-                thumbnailUrl: ''
-              });
-              imported++;
-            }
-          }
-          localStorage.setItem('universal_downloader_items', JSON.stringify(existingItems));
-        } catch (e) {
-          errors.push('Failed to import download history');
-        }
-      }
-    } catch (e) {
-      errors.push('Invalid JSON format');
-    }
-
-    return { imported, errors };
-  }
+  static exportLinksBackup = exportLinksBackup;
+  static importLinksBackup = importLinksBackup;
 }

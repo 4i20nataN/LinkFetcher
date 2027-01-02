@@ -12,6 +12,7 @@ class ProbeArgs {
 @InvokeArg
 class SearchArgs {
     var query: String = ""
+    var searchId: String? = null
     var platform: String = "youtube"
     var maxResults: Int? = null
     var proxy: String? = null
@@ -21,6 +22,8 @@ class SearchArgs {
 class ExecuteArgs {
     var argv: List<String> = emptyList()
     var processId: String = ""
+    var retryWithoutSubs: Boolean = false
+    var fallbackFormat: String? = null
     // Rust marca true quando `--ppa` (normalizar/nitidez) foi removido do
     // argv mobile: o arquivo sai sem os filtros — avisa em vez de calar.
     var warnFilters: Boolean = false
@@ -44,6 +47,7 @@ class CancelArgs {
 @InvokeArg
 class OpenArgs {
     var path: String = ""
+    var subdir: String? = null
 }
 
 @InvokeArg

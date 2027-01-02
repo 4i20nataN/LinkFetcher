@@ -16,6 +16,8 @@ pub struct DownloadParams {
     pub id: String,
     pub url: String,
     #[serde(default)]
+    pub output_dir: Option<String>,
+    #[serde(default)]
     pub format: Option<String>,
     #[serde(default)]
     pub audio_only: Option<bool>,
@@ -152,8 +154,9 @@ fn replace_hms(input: &str) -> String {
             out.push_str(&rep);
             i += len;
         } else {
-            out.push(b[i] as char);
-            i += 1;
+            let c = input[i..].chars().next().unwrap();
+            out.push(c);
+            i += c.len_utf8();
         }
     }
     out
@@ -195,8 +198,9 @@ fn replace_ms(input: &str) -> String {
             out.push_str(&rep);
             i += len;
         } else {
-            out.push(b[i] as char);
-            i += 1;
+            let c = input[i..].chars().next().unwrap();
+            out.push(c);
+            i += c.len_utf8();
         }
     }
     out
@@ -251,8 +255,9 @@ fn replace_date(input: &str) -> String {
             out.push_str(&rep);
             i += len;
         } else {
-            out.push(b[i] as char);
-            i += 1;
+            let c = input[i..].chars().next().unwrap();
+            out.push(c);
+            i += c.len_utf8();
         }
     }
     out
@@ -301,86 +306,48 @@ pub fn sanitize_filename(name: &str, strict: bool) -> String {
     s
 }
 
-/// Remove faixas de áudio do seletor (+ fallback `bv*`).
-fn video_only_format(format: &str) -> String {
-    let mut f = format.to_owned();
-    while let Some(start) = f.find("+ba[ext=") {
-        let rest = &f[start + "+ba[ext=".len()..];
-        let word_len = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .map(|c| c.len_utf8())
-            .sum::<usize>();
-        if rest[word_len..].starts_with(']') {
-            f.replace_range(start..start + "+ba[ext=".len() + word_len + 1, "");
-        } else {
-            break;
-        }
+/// Os presets compõem alternativas separadas por /, cada uma com uma
+/// faixa de vídeo e, opcionalmente, +áudio. Nunca recorte substrings como
+/// "/b": isso corrompe o segundo bv* dos presets de vídeos verticais.
+fn select_format(format: &str, video_only: bool, fps: Option<f64>) -> String {
+    let fps = fps.filter(|n| n.is_finite() && *n > 0.0);
+    if !video_only && fps.is_none() {
+        return format.to_owned();
     }
-    f = f.replace("+ba", "");
-    f = f.replace("/ba", "");
-    f = f.replace("/b", "");
-    let f = f.trim_end_matches('/').to_owned();
-    if f.is_empty() {
-        "bv*".to_owned()
-    } else {
-        f
-    }
-}
-
-/// Injeta `[fps<=N]` em `bv*`/`bestvideo`; fallbacks intactos p/ degradar com resolução.
-fn inject_fps_filter(format: &str, fps: f64) -> String {
-    let tag = format!("[fps<={}]", fmt_num(fps));
-    let mut out = String::with_capacity(format.len() + 16);
-    let b = format.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if format[i..].starts_with("bv*") {
-            out.push_str("bv*");
-            i += 3;
-            let mut end = i;
-            while end < b.len() && b[end] == b'[' {
-                let mut depth = 0;
-                let mut in_quotes = false;
-                let mut j = end;
-                while j < b.len() {
-                    let c = b[j];
-                    if c == b'"' {
-                        in_quotes = !in_quotes;
-                    }
-                    if !in_quotes {
-                        if c == b'[' {
-                            depth += 1;
-                        } else if c == b']' {
-                            depth -= 1;
-                            if depth == 0 {
-                                j += 1;
-                                break;
-                            }
-                        }
-                    }
-                    j += 1;
-                }
-                end = j;
-            }
-            out.push_str(&format[i..end]);
-            out.push_str(&tag);
-            i = end;
+    let mut branches = Vec::new();
+    for branch in format.split('/') {
+        let (video, audio) = branch.split_once('+').unwrap_or((branch, ""));
+        let selector = video.split('[').next().unwrap_or_default();
+        let is_video = matches!(selector, "bv" | "bv*" | "bestvideo" | "bestvideo*");
+        if video_only && matches!(selector, "ba" | "bestaudio" | "b" | "best") {
             continue;
         }
-        if format[i..].starts_with("bestvideo") {
-            let after = i + "bestvideo".len();
-            if after >= b.len() || b[after] != b'[' {
-                out.push_str("bestvideo");
-                out.push_str(&tag);
-                i = after;
-                continue;
+        // bv* admite áudio embutido. bv exige uma faixa só de vídeo.
+        let mut result = if video_only && is_video {
+            format!("bv{}", &video[selector.len()..])
+        } else {
+            video.to_owned()
+        };
+        if let Some(limit) = fps {
+            if is_video && !video.contains("[fps") {
+                result.push_str(&format!("[fps<={}]", fmt_num(limit)));
             }
         }
-        out.push(b[i] as char);
-        i += 1;
+        if !video_only && !audio.is_empty() {
+            result.push('+');
+            result.push_str(audio);
+        }
+        if !result.is_empty() { branches.push(result); }
     }
-    out
+    if branches.is_empty() { "bv".into() } else { branches.join("/") }
+}
+
+pub fn fallback_format(params: &DownloadParams) -> Option<String> {
+    match non_empty(&params.format) {
+        None | Some(DEFAULT_FORMAT | "bestaudio/best" | "best" | "bv") => None,
+        _ if is_true(&params.audio_only) => Some("bestaudio/best".into()),
+        _ => Some(select_format(DEFAULT_FORMAT, is_true(&params.video_only), params.fps_max)),
+    }
 }
 
 /// Monta o argv (+ `--no-cache-dir`: zero resíduo fora dos downloads).
@@ -401,20 +368,24 @@ pub fn build_args(
         PROGRESS_TEMPLATE.to_owned(),
     ];
 
-    let mut final_format = non_empty(&params.format)
-        .unwrap_or(DEFAULT_FORMAT)
-        .to_owned();
-    if is_true(&params.video_only) {
-        final_format = video_only_format(&final_format);
-    }
-    // Teto de FPS no seletor; fallbacks sem filtro p/ degradar com resolução.
-    if !is_true(&params.audio_only) {
-        if let Some(fps) = params.fps_max {
-            if fps > 0.0 {
-                final_format = inject_fps_filter(&final_format, fps);
-            }
-        }
-    }
+    // O caminho depois de mux/conversão é a única fonte do resultado final.
+    // --print implica quiet/simulate. Mantemos o progresso e a execução reais.
+    // No Android o plugin lê um arquivo exclusivo via --print-to-file.
+    #[cfg(not(target_os = "android"))]
+    args.extend([
+        "--ignore-config".to_owned(),
+        "--print".to_owned(),
+        "after_move:LF_FINAL=%(filepath)j".to_owned(),
+        "--no-simulate".to_owned(),
+        "--no-quiet".to_owned(),
+    ]);
+
+    let audio_only = is_true(&params.audio_only);
+    let final_format = select_format(
+        non_empty(&params.format).unwrap_or(if audio_only { "bestaudio/best" } else { DEFAULT_FORMAT }),
+        !audio_only && is_true(&params.video_only),
+        if audio_only { None } else { params.fps_max },
+    );
     args.push("--format".to_owned());
     args.push(final_format);
 
@@ -557,6 +528,9 @@ pub fn build_args(
     let safe_name = non_empty(&params.custom_filename)
         .map(|n| sanitize_filename(n, is_true(&params.restrict_filenames)))
         .unwrap_or_default();
+    // % nas pastas é literal. Só o nome recebe a sintaxe de template.
+    let literal_dir = output_dir.to_string_lossy().replace('%', "%%");
+    let output_dir = Path::new(&literal_dir);
     let template = if safe_name.is_empty() {
         output_dir.join("%(title)s.%(ext)s")
     } else {
@@ -590,6 +564,16 @@ mod tests {
     }
 
     #[test]
+    fn filenames_preserve_unicode_around_times_and_dates() {
+        assert_eq!(
+            sanitize_filename("Ação 🎥 às 09:30 • 北京 1/12/2026 2:00:01", false),
+            "Ação 🎥 às 09m30s • 北京 1-12-2026 2h00m01s"
+        );
+        assert_eq!(select_format("é/bv*", false, Some(30.0)), "é/bv*[fps<=30]");
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
     fn minimal_matches_spawn_defaults() {
         let p = DownloadParams {
             url: "https://x/y".into(),
@@ -610,13 +594,19 @@ mod tests {
                 PROGRESS_TEMPLATE,
             ]
         );
+        let template = dir().join("%(title)s.%(ext)s");
         assert_eq!(
             &a[9..],
             &[
+                "--ignore-config",
+                "--print",
+                "after_move:LF_FINAL=%(filepath)j",
+                "--no-simulate",
+                "--no-quiet",
                 "--format",
                 "bestvideo+bestaudio/best",
                 "-o",
-                "/dl/%(title)s.%(ext)s",
+                template.to_str().unwrap(),
                 "--",
                 "https://x/y",
             ]
@@ -654,7 +644,12 @@ mod tests {
             .find(|w| w[0] == "--format")
             .map(|w| w[1].clone())
             .unwrap();
-        assert_eq!(f, "bv*[height<=1080]");
+        assert_eq!(f, "bv[height<=1080]");
+        assert_eq!(select_format(DEFAULT_FORMAT, true, None), "bv");
+        assert_eq!(
+            select_format("bv*[height<=720]+ba/b[height<=720]/bv*[width<=720]+ba/b[width<=720]", true, Some(30.0)),
+            "bv[height<=720][fps<=30]/bv[width<=720][fps<=30]"
+        );
     }
 
     #[test]
@@ -751,9 +746,9 @@ mod tests {
     #[test]
     fn fps_filter_keeps_resolution_priority() {
         // Preset 1080p + codec com aspas + fps 30.
-        let f = inject_fps_filter(
+        let f = select_format(
             "bv*[vcodec~=\"^(avc|h264)\"][height<=1080]+ba/b[height<=1080]",
-            30.0,
+            false, Some(30.0),
         );
         assert_eq!(
             f,
@@ -761,7 +756,7 @@ mod tests {
         );
         // 'best' (Melhor) filtra só o ramo bestvideo; fallback intacto.
         assert_eq!(
-            inject_fps_filter("bestvideo+bestaudio/best", 60.0),
+            select_format("bestvideo+bestaudio/best", false, Some(60.0)),
             "bestvideo[fps<=60]+bestaudio/best"
         );
     }
@@ -782,7 +777,7 @@ mod tests {
             .map(|w| w[1].clone())
             .unwrap();
         // "12:30:45" → "12h30m45s"; "/" → "-"; "?" → "_".
-        assert_eq!(o, "/dl/Show 12h30m45s - Final_.%(ext)s");
+        assert_eq!(Path::new(&o), dir().join("Show 12h30m45s - Final_.%(ext)s"));
         let ppa = a
             .windows(2)
             .find(|w| w[0] == "--ppa")

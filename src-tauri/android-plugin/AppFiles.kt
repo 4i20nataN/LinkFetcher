@@ -31,17 +31,16 @@ internal class AppFiles(private val activity: Activity) {
         return File(canon)
     }
 
-    fun newestFile(known: String?): String? {
-        known?.takeIf { File(it).exists() }?.let { return it }
-        val dir = try {
-            activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: return null
-        } catch (_: Exception) {
-            return null
+    private fun copy(src: File, out: java.io.OutputStream, cancelled: () -> Boolean) {
+        src.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                check(!cancelled()) { "Publicação cancelada" }
+                val n = input.read(buffer)
+                if (n < 0) break
+                out.write(buffer, 0, n)
+            }
         }
-        return dir.listFiles()
-            ?.filter { f -> f.isFile && !YtDlpParsing.isTempArtifact(f.name) && !YtDlpParsing.isSidecar(f.name) }
-            ?.maxByOrNull { it.lastModified() }
-            ?.absolutePath
     }
 
     // Copia o arquivo final (pasta privada do app, invisível ao usuário) para
@@ -51,7 +50,7 @@ internal class AppFiles(private val activity: Activity) {
     // SDK 29+: MediaStore com RELATIVE_PATH (sem permissão).
     // SDK 24-28: pasta pública + MediaScanner (precisa da permissão
     // WRITE_EXTERNAL_STORAGE, já declarada com maxSdkVersion=28).
-    fun publishToPublicDownloads(src: File, subdir: String? = null): String? {
+    fun publishToPublicDownloads(src: File, subdir: String? = null, cancelled: () -> Boolean = { false }): String? {
         // Nulo (frontend antigo) = padrão "LinkFetcher". String vazia = raiz de
         // Downloads (escolha explícita do usuário). Qualquer valor suspeito é
         // sanitizado — nunca escreve fora de Downloads.
@@ -82,8 +81,8 @@ internal class AppFiles(private val activity: Activity) {
                 ) ?: return null
                 try {
                     resolver.openOutputStream(uri)?.use { out ->
-                        src.inputStream().use { it.copyTo(out, bufferSize = 64 * 1024) }
-                    } ?: return null
+                        copy(src, out, cancelled)
+                    } ?: error("Falha ao abrir destino")
                     values.clear()
                     values.put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
                     resolver.update(uri, values, null, null)
@@ -91,7 +90,7 @@ internal class AppFiles(private val activity: Activity) {
                     try { resolver.delete(uri, null, null) } catch (_: Exception) { }
                     throw e
                 }
-                Log.i(TAG, "publicado em $relPath: $uri")
+                Log.i(TAG, "publicado")
                 uri.toString()
             } else {
                 val pub = if (clean.isEmpty()) Environment.getExternalStoragePublicDirectory(
@@ -101,18 +100,25 @@ internal class AppFiles(private val activity: Activity) {
                     clean
                 )
                 if (!pub.exists() && !pub.mkdirs()) return null
-                val dst = File(pub, src.name)
-                src.inputStream().use { input ->
-                    dst.outputStream().use { input.copyTo(it, bufferSize = 64 * 1024) }
+                var dst = File(pub, src.name)
+                var index = 1
+                while (!dst.createNewFile()) {
+                    dst = File(pub, "${src.nameWithoutExtension} (${index++}).${src.extension}")
+                }
+                try {
+                    dst.outputStream().use { copy(src, it, cancelled) }
+                } catch (e: Exception) {
+                    dst.delete()
+                    throw e
                 }
                 android.media.MediaScannerConnection.scanFile(
                     activity, arrayOf(dst.absolutePath), null, null
                 )
-                Log.i(TAG, "publicado (legado): ${dst.absolutePath}")
+                Log.i(TAG, "publicado (legado)")
                 dst.absolutePath
             }
         } catch (e: Exception) {
-            Log.w(TAG, "publish falhou (best-effort): ${e.message}")
+            Log.w(TAG, "publish falhou (best-effort): ${e.javaClass.simpleName}")
             null
         }
     }

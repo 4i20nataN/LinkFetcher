@@ -1,7 +1,7 @@
 import React, { useMemo, useState, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
 import { RENDER_PROFILE } from '../core/perf/renderProfile';
-import { isAndroid } from '../core/ytdlp/YtDlpAdapter';
+import { isAndroid } from '../core/platform';
 
 const ACCENT_MAP: Record<string, { primary: string; rgb: string; hover: string; glow: string }> = {
   indigo: { primary: '#6366f1', rgb: '99, 102, 241', hover: '#4f46e5', glow: 'rgba(79,70,229,0.20)' },

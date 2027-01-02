@@ -12,3 +12,13 @@ describe('buildArgsPreview', () => {
     expect(video).not.toContain('--keep-video');
   });
 });
+
+it('keeps both orientations and excludes muxed streams in video-only mode', () => {
+  const args = buildArgsPreview({
+    url: 'https://example.org/v',
+    formatString: 'bv*[height<=720]+ba/b[height<=720]/bv*[width<=720]+ba/b[width<=720]',
+    videoOnly: true,
+    fpsMax: 30,
+  });
+  expect(args[args.indexOf('--format') + 1]).toBe('bv[height<=720][fps<=30]/bv[width<=720][fps<=30]');
+});

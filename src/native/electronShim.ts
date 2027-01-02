@@ -29,10 +29,13 @@ export function setupElectronShim() {
           return selected as unknown as T;
         }
         case 'save-description': {
-          const payload = (args[0] as { filename: string; content: string }) || { filename: '', content: '' };
+          const payload = (args[0] as { filename: string; content: string; outputDir?: string; publicSubdir?: string })
+            || { filename: '', content: '' };
           const res = await invoke<T>('fs_save_description', {
             filename: payload.filename,
             content: payload.content,
+            outputDir: payload.outputDir,
+            publicSubdir: payload.publicSubdir,
           });
           return res;
         }

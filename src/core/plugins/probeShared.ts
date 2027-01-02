@@ -1,97 +1,105 @@
-// Builders compartilhados do probe yt-dlp (fonte única; antes duplicados
-// em Providers.ts e YtDlpProvider.ts).
-import type { MediaInfo, PlatformId, MediaType } from '../../types';
+// Conversão compartilhada pelas páginas e pelos arquivos diretos.
+import type { MediaInfo, MediaFormat, PlatformId } from '../../types';
 import { probeUrlWithAdapter } from '../ytdlp/YtDlpAdapter';
 
-const rand = (min: number, max: number) => Math.floor(Math.random() * (max - min + 1)) + min;
+export function directMediaType(pathname: string): 'audio' | 'video' | undefined {
+  if (/\.(?:mp3|wav|ogg|oga|m4a|aac|flac|opus|weba|aiff|wma)$/i.test(pathname)) return 'audio';
+  if (/\.(?:mp4|webm|mov|mkv|m4v|avi|flv|mpg|mpeg|wmv|ogv)$/i.test(pathname)) return 'video';
+}
 
 export async function probeWithYtdlp(url: string, options?: { proxy?: string }): Promise<Record<string, unknown>> {
   return probeUrlWithAdapter({ url, ...options });
 }
 
+const text = (value: unknown) => typeof value === 'string' ? value.trim() : '';
+const positive = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+
 export function resolveFormatSize(f: Record<string, unknown>, totalDuration: number): { sizeEst: string; sizeBytes: number } {
-  const raw = (f.filesize as number) || 0;
-  const approx = (f.filesize_approx as number) || 0;
-  let bytes = raw || approx;
+  const bytes = positive(f.filesize) || positive(f.filesize_approx)
+    || Math.round(positive(f.tbr) * 125 * positive(totalDuration));
+  if (!positive(bytes)) return { sizeEst: 'N/A', sizeBytes: 0 };
+  const mb = bytes / 1024 / 1024;
+  return {
+    sizeEst: mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb.toFixed(1)} MB`,
+    sizeBytes: bytes,
+  };
+}
 
-  // Sem tamanho: estima via bitrate total × duração.
-  if (!bytes && totalDuration > 0) {
-    const tbr = (f.tbr as number) || 0;
-    if (tbr > 0) {
-      bytes = Math.round((tbr * 1000 / 8) * totalDuration);
-    }
-  }
+function probeSubLangs(value: unknown): string[] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
+  return Object.keys(value).map(l => l.trim().toLowerCase()).filter(Boolean).sort();
+}
 
-  if (bytes > 0) {
-    const mb = bytes / 1024 / 1024;
-    return {
-      sizeEst: mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb.toFixed(1)} MB`,
-      sizeBytes: bytes,
-    };
-  }
-  return { sizeEst: 'N/A', sizeBytes: 0 };
+function parseFormat(f: Record<string, unknown>, duration: number, pathExt: string): MediaFormat | undefined {
+  if (!text(f.ext) && !text(f.format_id) && !text(f.vcodec) && !text(f.acodec) && !text(f.resolution)) return;
+  const ext = text(f.ext).toLowerCase() || pathExt;
+  const note = text(f.format_note);
+  const resolution = text(f.resolution);
+  const video = text(f.vcodec);
+  const audio = text(f.acodec);
+  if (ext === 'mhtml' || /storyboard/i.test(note) || (video === 'none' && audio === 'none')) return;
+
+  // Alguns arquivos diretos trazem apenas a extensão. Um codec explícito
+  // prevalece sobre o contêiner (WebM/MP4 também podem conter só áudio).
+  let type: 'audio' | 'video' | undefined;
+  if (video && video !== 'none') type = 'video';
+  else if (video === 'none' || /audio only/i.test(resolution)) type = 'audio';
+  else if (/\d+x\d+/i.test(resolution) || positive(f.fps)) type = 'video';
+  else if (audio && audio !== 'none') type = 'audio';
+  else type = directMediaType('.' + ext);
+  if (!type) return;
+
+  return {
+    id: text(f.format_id) || ext || type,
+    ext,
+    quality: resolution || note || ext || 'N/A',
+    ...resolveFormatSize(f, duration),
+    codec: [video, audio].filter(c => c && c !== 'none').join(' / ') || 'N/A',
+    fps: positive(f.fps) || undefined,
+    type,
+  };
+}
+
+function displayDuration(seconds: number) {
+  if (!seconds) return '';
+  const whole = Math.floor(seconds);
+  const parts = [Math.floor(whole / 60) % 60, whole % 60];
+  if (whole >= 3600) parts.unshift(Math.floor(whole / 3600));
+  return parts.map(n => String(n).padStart(2, '0')).join(':');
 }
 
 export function buildMediaInfoFromProbe(metadata: Record<string, unknown>, url: string, platform: PlatformId): MediaInfo {
-  const totalDuration = (metadata.duration as number) || 0;
-  // Legendas do probe: manuais (`subtitles`) + geradas (`automatic_captions`).
-  const probeSubLangs = (v: unknown): string[] => {
-    if (!v || typeof v !== 'object') return [];
-    return Object.keys(v as Record<string, unknown>)
-      .map((l) => l.trim().toLowerCase())
-      .filter(Boolean)
-      .sort();
-  };
-  const formats = (metadata.formats as Array<Record<string, unknown>> | undefined)
-    ?.filter((f) => {
-      const ext = ((f.ext as string) || '').toLowerCase();
-      const formatNote = ((f.format_note as string) || '').toLowerCase();
-      const vcodec = (f.vcodec as string) || 'none';
-      const acodec = (f.acodec as string) || 'none';
-      // Filtra storyboards/mídia vazia: senão viram a seleção padrão (formats[0]).
-      if (ext === 'mhtml' || formatNote === 'storyboard') return false;
-      if (vcodec === 'none' && acodec === 'none') return false;
-      return true;
-    })
-    .map((f) => {
-    const { sizeEst, sizeBytes } = resolveFormatSize(f, totalDuration);
-    return {
-      id: (f.format_id as string) || 'unknown',
-      ext: (f.ext as string) || 'mp4',
-      quality: (f.resolution as string) || (f.format_note as string) || (f.ext as string) || 'unknown',
-      sizeEst,
-      sizeBytes,
-      codec: `${f.vcodec || ''} / ${f.acodec || ''}`.trim(),
-      fps: typeof f.fps === 'number' ? (f.fps as number) : undefined,
-      type: (f.vcodec && f.vcodec !== 'none') ? 'video' as const : 'audio' as const
-    };
-  }) || [];
-
+  const duration = positive(metadata.duration);
+  const parsed = new URL(url);
+  const pathExt = directMediaType(parsed.pathname) ? parsed.pathname.split('.').pop()!.toLowerCase() : '';
+  const formats: MediaFormat[] = [];
+  const rawFormats = Array.isArray(metadata.formats) ? metadata.formats : [metadata];
+  for (const raw of rawFormats) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const format = parseFormat(raw, duration, pathExt);
+    if (format) formats.push(format);
+  }
+  if (!formats.length) throw new Error('Nenhum formato de áudio ou vídeo disponível.');
+  const main = formats.find(f => f.type === 'video') ?? formats[0];
+  const author = text(metadata.uploader) || text(metadata.channel);
   return {
-    id: (metadata.id as string) || `probe_${rand(10000, 99999)}`,
-    title: (metadata.title as string) || 'Unknown Title',
-    author: (metadata.uploader as string) || (metadata.channel as string) || 'Unknown',
-    channel: (metadata.uploader as string) || (metadata.channel as string) || 'Unknown',
-    duration: (metadata.duration_string as string) || '0:00',
-    durationSeconds: totalDuration,
-    resolution: (metadata.resolution as string) || 'Original',
-    sizeEst: formats.length > 0 ? formats[0].sizeEst : 'N/A',
+    id: text(metadata.id) || crypto.randomUUID(),
+    title: text(metadata.title) || parsed.pathname.split('/').pop() || parsed.hostname,
+    author,
+    channel: text(metadata.channel) || author,
+    duration: text(metadata.duration_string) || displayDuration(duration),
+    durationSeconds: duration,
+    resolution: text(metadata.resolution) || undefined,
+    sizeEst: main.sizeEst,
     formats,
-    codec: formats.length > 0 ? formats[0].codec : (metadata.vcodec as string) || 'N/A',
-    type: (() => {
-      const extractor = (metadata.extractor_type as string || '').toLowerCase();
-      const rawFormats = (metadata.formats as any[]) || [];
-      const hasVideo = rawFormats.some((f: any) => f.vcodec && f.vcodec !== 'none');
-      if (hasVideo || ['youtube', 'tiktok', 'twitter', 'twitch', 'vimeo', 'facebook', 'instagram', 'dailymotion'].includes(extractor)) return 'video' as const;
-      if (extractor.includes('audio') || extractor === 'soundcloud') return 'audio' as const;
-      return 'video' as const;
-    })() as MediaType,
-    publishDate: metadata.upload_date as string | undefined,
-    views: (metadata.view_count as number)?.toLocaleString(),
+    codec: main.codec,
+    type: main.type,
+    publishDate: text(metadata.upload_date) || undefined,
+    views: typeof metadata.view_count === 'number' ? metadata.view_count.toLocaleString() : undefined,
     platform,
     originalUrl: url,
-    thumbnailUrl: (metadata.thumbnail as string) || '',
-    description: (metadata.description as string) || undefined,
+    thumbnailUrl: text(metadata.thumbnail),
+    description: text(metadata.description) || undefined,
     status: 'success',
     subtitleLangs: {
       manual: probeSubLangs(metadata.subtitles),

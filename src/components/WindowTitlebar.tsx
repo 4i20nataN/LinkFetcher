@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import { Minus, Square, Copy, X } from 'lucide-react';
-import { isAndroid } from '../core/ytdlp/YtDlpAdapter';
+import { isAndroid } from '../core/platform';
 import { useApp } from '../context/AppContext';
 
 export const WindowTitlebar: React.FC = () => {

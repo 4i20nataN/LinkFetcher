@@ -49,12 +49,27 @@ type DownloadRequest = {
   formatOptions?: FormatOptions | null;
 };
 
+type ItemListener = (item: DownloadItem) => void;
+
 class DownloadEngineClass {
   private items: DownloadItem[] = [];
   private listeners: Set<EngineListener> = new Set();
+  private itemListeners: Map<string, Set<ItemListener>> = new Map();
 
   // Kill nativo por download. `cleanup` explícito: `true` = cancela e apaga
   // o .part; `false` = pausa e preserva p/ resume. Quem chama decide.
+  private attempts = new Map<string, symbol>();
+  private pendingNative = new Map<string, Promise<void>>();
+
+  // O processo, o cancelamento e a limpeza compartilham o id no Rust.
+  // Uma nova tentativa só pode usá-lo quando todos os anteriores terminarem.
+  private trackNative(id: string, command: Promise<unknown>) {
+    const pending = Promise.allSettled([this.pendingNative.get(id), command]).then(() => {
+      if (this.pendingNative.get(id) === pending) this.pendingNative.delete(id);
+    });
+    this.pendingNative.set(id, pending);
+  }
+
   private cancelFns = new Map<string, (cleanup: boolean) => void>();
   // Último notify de progresso por download (throttle de renders, ms).
   private lastProgressNotify = new Map<string, number>();
@@ -127,11 +142,12 @@ class DownloadEngineClass {
     return true;
   }
 
-  private async completeFromDiskIfPresent(item: DownloadItem): Promise<boolean> {
+  private async completeFromDiskIfPresent(item: DownloadItem, attempt?: symbol): Promise<boolean> {
     if (!item.filePath) return false;
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       const st = await invoke<{ exists: boolean; size: number }>('fs_file_stat', { path: item.filePath });
+      if (this.attempts.get(item.id) !== attempt) return false;
       if (st?.exists && st.size > 0) {
         // Caminho exato: só cura sem pós-processamento — ali um parcial
         // (merge/recode interrompido) existiria como "completo".
@@ -142,6 +158,7 @@ class DownloadEngineClass {
       // renomeou). Elege o final pelo mesmo radical no diretório.
       const el = await invoke<{ path: string; size: number; hasPart: boolean } | null>(
         'fs_elect_finished', { hintPath: item.filePath });
+      if (this.attempts.get(item.id) !== attempt) return false;
       if (!el?.path || !(el.size > 0) || el.hasPart) return false;
       if (this.hasPostProcessing(item)) {
         // Pós-processado: só com prova positiva (tamanho >= total conhecido)
@@ -160,9 +177,42 @@ class DownloadEngineClass {
   // Serial e best-effort; quem falhar aqui cura no resume (startDownload).
   // Pública p/ o botão de verificação da lista (retorna quantos curou).
   async reconcileUnfinished(): Promise<number> {
+    const isAndroid = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
+    let healed = 0;
+    if (isAndroid) {
+      const pending = this.items.filter(i => i.status === 'paused' || i.status === 'queued');
+      if (pending.length > 0) {
+        try {
+          const { invoke } = await import('@tauri-apps/api/core');
+          for (const item of pending) {
+            try {
+              const st: any = await invoke('ytdlp_job_state', { id: item.id });
+              if (st?.state === 'finished' && st.ok && st.filePath) {
+                const idx = this.items.findIndex(x => x.id === item.id);
+                if (idx >= 0 && (this.items[idx].status === 'paused' || this.items[idx].status === 'queued')) {
+                  this.items[idx] = {
+                    ...this.items[idx],
+                    status: 'completed',
+                    progress: 100,
+                    processing: false,
+                    filePath: st.filePath,
+                    publicUri: st.publicUri ?? this.items[idx].publicUri,
+                    subWarning: st.subWarning ?? this.items[idx].subWarning,
+                    sizeTotal: st.size > 0 ? st.size : this.items[idx].sizeTotal,
+                    sizeDownloaded: st.size > 0 ? st.size : this.items[idx].sizeDownloaded,
+                    finishedAt: new Date().toISOString(),
+                  };
+                  healed++;
+                }
+              }
+            } catch { /* melhor esforço */ }
+          }
+          if (healed > 0) this.notify();
+        } catch { /* melhor esforço */ }
+      }
+    }
     const cands = this.items.filter(i =>
       (i.status === 'paused' || i.status === 'queued') && !!i.filePath);
-    let healed = 0;
     for (const c of cands) {
       if (await this.completeFromDiskIfPresent(c)) healed++;
     }
@@ -196,6 +246,7 @@ class DownloadEngineClass {
   }
 
   private loadState() {
+    if (typeof localStorage === 'undefined') return;
     try {
       const raw = localStorage.getItem(ITEMS_KEY);
       if (!raw) return;
@@ -282,7 +333,10 @@ class DownloadEngineClass {
   }
 
   getItems(): DownloadItem[] {
-    return [...this.items];
+    // O armazenamento usa unshift (mais recente primeiro). Só as posições
+    // da fila são exibidas em FIFO, na mesma ordem usada pelo agendador.
+    const queued = this.items.filter(i => i.status === 'queued');
+    return this.items.map(i => i.status === 'queued' ? queued.pop()! : i);
   }
 
   addListener(listener: EngineListener) {
@@ -292,6 +346,31 @@ class DownloadEngineClass {
 
   removeListener(listener: EngineListener) {
     this.listeners.delete(listener);
+  }
+
+  subscribeItem(id: string, listener: ItemListener) {
+    let set = this.itemListeners.get(id);
+    if (!set) {
+      set = new Set();
+      this.itemListeners.set(id, set);
+    }
+    set.add(listener);
+    const current = this.items.find(i => i.id === id);
+    if (current) listener(current);
+  }
+
+  unsubscribeItem(id: string, listener: ItemListener) {
+    const set = this.itemListeners.get(id);
+    if (!set) return;
+    set.delete(listener);
+    if (set.size === 0) this.itemListeners.delete(id);
+  }
+
+  private notifyItem(id: string) {
+    const set = this.itemListeners.get(id);
+    if (!set || set.size === 0) return;
+    const item = this.items.find(i => i.id === id);
+    if (item) set.forEach(cb => cb(item));
   }
 
   private notify(persist = true) {
@@ -459,35 +538,45 @@ class DownloadEngineClass {
     this.processQueue();
   }
 
-  // advanceQueue: pausa única libera o slot; bulk (pauseAll) mantém false.
-  pauseDownload(id: string, advanceQueue = false) {
-    const item = this.items.find(i => i.id === id);
-    if (!item || item.status !== 'downloading') return;
+  pauseDownload(id: string, advanceQueue = true) {
+    this.stopDownloads(false, id, advanceQueue);
+  }
 
-    // Estado primeiro: o kill é fire-and-forget e o `catch` decide
-    // "intenção do usuário" vs "failed" pelo status.
-    item.status = 'paused';
-    item.speed = 0;
-    item.eta = 0;
-    item.processing = false;
-    item.activity = undefined;
-    this.touch(id);
-
-    // Mata o processo preservando o .part (resume reaproveita).
-    const cancelFn = this.cancelFns.get(id);
-    if (cancelFn) {
-      try { cancelFn(false); } catch {}
-      this.cancelFns.delete(id);
-    } else {
-      // Sem handle local (ex. reload com nativo órfão): tenta matar direto.
-      this.forceNativeCancel(id, false, item.title);
+  // Sem id, transiciona todo o lote em uma passada. Somente o encerramento
+  // nativo é individual. Pausar a fila também bloqueia os itens em espera.
+  private stopDownloads(cancel: boolean, id?: string, advanceQueue = false) {
+    let changed = false;
+    for (let index = 0; index < this.items.length; index++) {
+      const item = this.items[index];
+      if (id !== undefined && item.id !== id) continue;
+      if (item.status !== 'downloading' && item.status !== 'queued'
+        && !(cancel && item.status === 'paused')) continue;
+      changed = true;
+      this.items[index] = {
+        ...item,
+        status: cancel ? 'cancelled' : 'paused',
+        speed: 0, eta: 0, processing: false, activity: undefined,
+      };
+      const preparing = this.attempts.delete(item.id);
+      const kill = this.cancelFns.get(item.id);
+      if (kill) {
+        try { kill(cancel); } catch {}
+        this.cancelFns.delete(item.id);
+      } else if (!preparing && item.status === 'downloading') {
+        this.forceNativeCancel(item.id, cancel, item.title);
+      }
+      this.stopPoll(item.id);
+      this.unlistenFns.get(item.id)?.();
+      this.unlistenFns.delete(item.id);
+      this.lastProgressNotify.delete(item.id);
+      this.lastEventSig.delete(item.id);
+      this.lastEventAt.delete(item.id);
+      if (cancel && (item.filePath || item.status === 'downloading' || item.sizeDownloaded > 0)) {
+        this.fireCleanup(item.id, item.filePath);
+      }
+      if (id !== undefined) break;
     }
-    this.stopPoll(id);
-    this.unlistenFns.get(id)?.();
-    this.unlistenFns.delete(id);
-    this.lastProgressNotify.delete(id);
-    this.lastEventSig.delete(id);
-
+    if (!changed) return;
     this.notify();
     if (advanceQueue) this.processQueue();
   }
@@ -506,49 +595,18 @@ class DownloadEngineClass {
   // Limpeza de parciais (.part/.ytdl/.cuttmp/-Frag*). Nunca toca o arquivo
   // final — seguro p/ qualquer status.
   private fireCleanup(id: string, filePath?: string) {
-    import('@tauri-apps/api/core').then(({ invoke }) =>
-      invoke('ytdlp_cleanup', { id, filePath }).catch(() => {})
-    ).catch(() => {});
+    this.trackNative(id, import('@tauri-apps/api/core').then(({ invoke }) =>
+      invoke('ytdlp_cleanup', { id, filePath })
+    ));
   }
 
-  // advanceQueue: cancelamento único avança a fila; bulk mantém false.
-  cancelDownload(id: string, advanceQueue = false) {
-    const item = this.items.find(i => i.id === id);
-    if (!item) return;
-    if (!['queued', 'downloading', 'paused'].includes(item.status)) return;
-
-    // Estado primeiro (mesmo motivo do pauseDownload): kill é async e o
-    // desfecho do invoke consulta o status.
-    item.status = 'cancelled';
-    item.speed = 0;
-    item.eta = 0;
-    item.processing = false;
-    item.activity = undefined;
-    this.touch(id);
-
-    // Cancelamento definitivo: mata o nativo + apaga .part.
-    const cancelFn = this.cancelFns.get(id);
-    if (cancelFn) {
-      try { cancelFn(true); } catch {}
-      this.cancelFns.delete(id);
-    } else {
-      this.forceNativeCancel(id, true, item.title);
-    }
-    this.stopPoll(id);
-    this.unlistenFns.get(id)?.();
-    this.unlistenFns.delete(id);
-    this.lastProgressNotify.delete(id);
-    this.lastEventSig.delete(id);
-    this.fireCleanup(item.id, item.filePath);
-
-    this.notify();
-    if (advanceQueue) this.processQueue();
+  cancelDownload(id: string, advanceQueue = true) {
+    this.stopDownloads(true, id, advanceQueue);
   }
 
-  // Excluir: ativo primeiro para o nativo (kill com cleanup) e só então
-  // some da lista — senão o yt-dlp segue em background. Finalizado só
-  // remove o registro (arquivo em disco intacto).
+  // Ativo: encerra antes de remover. Finalizado: mantém o arquivo em disco.
   removeDownload(id: string) {
+    this.attempts.delete(id);
     const item = this.items.find(i => i.id === id);
     if (!item) return;
     const isActive = ['queued', 'downloading', 'paused'].includes(item.status);
@@ -580,9 +638,9 @@ class DownloadEngineClass {
   // item pausado sem cancelFn, etc. Fire-and-forget — erro significa "nada
   // rodando", que já é o estado desejado.
   private forceNativeCancel(id: string, cleanup: boolean, title = '') {
-    import('@tauri-apps/api/core').then(({ invoke }) =>
-      invoke('ytdlp_cancel', { id, cleanup, title }).catch(() => {})
-    ).catch(() => {});
+    this.trackNative(id, import('@tauri-apps/api/core').then(({ invoke }) =>
+      invoke('ytdlp_cancel', { id, cleanup, title })
+    ));
   }
 
   // Registra um arquivo já salvo em disco (ex. capa) como item concluído,
@@ -656,56 +714,52 @@ class DownloadEngineClass {
   }
 
   pauseAll() {
-    this.items
-      .filter(i => i.status === 'downloading')
-      .forEach(i => this.pauseDownload(i.id));
+    this.stopDownloads(false);
   }
 
   resumeAll() {
-    this.items
-      .filter(i => i.status === 'paused')
-      .forEach(i => this.resumeDownload(i.id));
+    let changed = false;
+    this.items = this.items.map(item => {
+      if (item.status !== 'paused') return item;
+      changed = true;
+      return { ...item, status: 'queued', processing: false };
+    });
+    if (!changed) return;
+    this.notify();
+    this.processQueue();
   }
 
   cancelAll() {
-    this.items
-      .filter(i => ['queued', 'downloading'].includes(i.status))
-      .forEach(i => this.cancelDownload(i.id));
+    this.stopDownloads(true);
   }
 
   private processQueue() {
-    // Uma única passada: conta ativos e coleta enfileirados já com a chave
-    // numérica de ordenação pré-computada (antes: filter+length, filter de
-    // novos e `new Date()` dentro do comparator a cada comparação).
     const maxConcurrent = this.settings.maxConcurrent || 3;
-    let activeCount = 0;
-    const candidates: { item: DownloadItem; addedAtMs: number }[] = [];
-    for (const i of this.items) {
-      if (i.status === 'downloading') activeCount++;
-      else if (i.status === 'queued') candidates.push({ item: i, addedAtMs: Date.parse(i.addedAt) || 0 });
+    let available = maxConcurrent;
+    for (const item of this.items) {
+      if (item.status === 'downloading' && --available <= 0) return;
     }
-
-    if (activeCount >= maxConcurrent) return;
-
-    candidates.sort((a, b) => a.addedAtMs - b.addedAtMs);
-
-    const toStart = candidates.slice(0, maxConcurrent - activeCount);
-
-    for (const c of toStart) {
-      this.startDownload(c.item);
+    // A posição persistida já codifica a prioridade, inclusive após mover.
+    for (const item of this.getQueuedDownloads().slice(0, available)) {
+      this.startDownload(item);
     }
   }
 
   private async startDownload(item: DownloadItem) {
+    // Uma resposta atrasada da tentativa anterior não pode tocar o retry.
+    const attempt = Symbol(item.id);
+    this.attempts.set(item.id, attempt);
     item.status = 'downloading';
     this.lastEventAt.set(item.id, Date.now());
     this.lastEventSig.delete(item.id);
     this.touch(item.id);
     this.notify();
 
-    // Desktop Tauri é o único transporte (web/mobile removidos).
+    // O transporte Tauri é compartilhado entre desktop e Android.
     const isTauri = typeof window !== 'undefined' && ('__TAURI__' in window || '__TAURI_INTERNALS__' in window);
-    if (!isTauri) {      const live = this.items.find(i => i.id === item.id) ?? item;
+    if (!isTauri) {
+      this.attempts.delete(item.id);
+      const live = this.items.find(i => i.id === item.id) ?? item;
       live.status = 'failed';
       live.error = 'Download disponível apenas no app desktop';
       this.touch(live.id);
@@ -713,27 +767,31 @@ class DownloadEngineClass {
       return;
     }
     // Arquivo final já em disco (kill após renomear): conclui sem spawn.
-    if (await this.completeFromDiskIfPresent(item)) {
+    const previous = this.pendingNative.get(item.id);
+    if (previous) await previous;
+    if (this.attempts.get(item.id) !== attempt) return;
+    const healed = await this.completeFromDiskIfPresent(item, attempt);
+    if (this.attempts.get(item.id) !== attempt) return;
+    if (healed) {
+      this.attempts.delete(item.id);
       this.processQueue();
       return;
     }
-    await this.startTauriDownload(item);
+    try {
+      await this.startTauriDownload(item, attempt);
+    } finally {
+      if (this.attempts.get(item.id) === attempt) this.attempts.delete(item.id);
+    }
   }
-  private async startTauriDownload(item: DownloadItem) {
+  private async startTauriDownload(item: DownloadItem, attempt: symbol) {
+    const current = () => this.attempts.get(item.id) === attempt;
     const { adapterErrorMessage } = await import('../ytdlp/YtDlpAdapter');
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       const { listen } = await import('@tauri-apps/api/event');
 
-      // Get default download dir
-      let outputDir = this.settings.defaultDir || '';
-      if (!outputDir) {
-        try {
-          outputDir = await invoke('fs_get_downloads_path');
-        } catch {
-          outputDir = '';
-        }
-      }
+      if (!current()) return;
+      const outputDir = this.settings.defaultDir || undefined;
 
       // Prepare params for ytdlp_download (uses DownloadParams from args.rs)
       const params = {
@@ -773,9 +831,19 @@ class DownloadEngineClass {
         outputDir,
       };
 
+      let started = false;
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        this.stopPoll(item.id);
+        this.unlistenFns.get(item.id)?.();
+        this.unlistenFns.delete(item.id);
+      };
+
       // Handler de progresso unificado (suporta listen do Tauri desktop e CustomEvent no Android)
       const handleProgressData = (data: any) => {
-        if (!data || data.id !== item.id) return;
+        if (!started || settled || !current() || !data || data.id !== item.id) return;
         const sig = progressEventSignature(data);
         if (this.lastEventSig.get(item.id) === sig) return;
         this.lastEventSig.set(item.id, sig);
@@ -814,6 +882,8 @@ class DownloadEngineClass {
         handleProgressData(event.payload);
       });
 
+      if (!current()) { unlisten(); return; }
+
       // Listen for yt-dlp-progress CustomEvents (Android WebView)
       const onCustomProgress = (e: Event) => {
         handleProgressData((e as CustomEvent).detail);
@@ -832,19 +902,10 @@ class DownloadEngineClass {
       if (typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent)) {
         this.stopPoll(item.id);
         const timer = setInterval(() => {
-          this.pollProgress(item.id).catch(() => {});
+          if (current()) this.pollProgress(item.id, attempt).catch(() => {});
         }, 1000);
         this.pollTimers.set(item.id, timer);
       }
-
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        this.stopPoll(item.id);
-        this.unlistenFns.get(item.id)?.();
-        this.unlistenFns.delete(item.id);
-      };
 
       // Kill hook p/ cancel/pausa. `cleanup` explícito: pause=false
       // preserva o .part; cancel/delete=true apaga.
@@ -858,69 +919,31 @@ class DownloadEngineClass {
         const args = cleanup
           ? { id: item.id, cleanup: true, title: item.title }
           : { id: item.id, title: item.title };
-        invoke('ytdlp_cancel', args).catch(() => {});
+        this.trackNative(item.id, invoke('ytdlp_cancel', args));
       });
 
       // Start download
-      const resultPath = await invoke<string>('ytdlp_download', { options: params });
+      started = true;
+      const download = invoke<string | { filePath: string; size?: number; subWarning?: string }>('ytdlp_download', { options: params });
+      this.trackNative(item.id, download);
+      const result = await download;
+      if (!current()) return;
       finish();
-      // Re-find: o closure pode estar obsoleto (ver applyTerminalEvent).
-      // Limpeza total aqui também (antes vazava listener/unlisten/poll a cada
-      // conclusão por este caminho).
-      const done = this.items.find(i => i.id === item.id);
-      if (resultPath && done && done.status === 'downloading') {
-        done.status = 'completed';
-        done.progress = 100;
-        done.processing = false;
-        done.filePath = resultPath;
-        done.finishedAt = new Date().toISOString();
-        this.cancelFns.delete(done.id);
-        this.stopPoll(done.id);
-        this.lastEventAt.delete(done.id);
-        this.lastEventSig.delete(done.id);
-        this.lastProgressNotify.delete(done.id);
-        this.unlistenFns.get(done.id)?.();
-        this.unlistenFns.delete(done.id);
-        this.touch(done.id);
-        this.notify();
+      const file = typeof result === 'string' ? { filePath: result } : result;
+      if (!file?.filePath) throw new Error('Download sem arquivo final');
+      if (this.applyTerminalEvent(item.id, { ...file, type: 'complete' })) {
         this.processQueue();
       }
-    } catch (error: any) {
-      // O kill de pausa/cancelamento rejeita o invoke de propósito: a intenção
-      // do usuário prevalece — nunca converter em "failed".
-      const live = this.items.find(i => i.id === item.id);
-      if (!live) return;
-      if (live.status === 'paused' || live.status === 'cancelled') {
-        live.processing = false;
-        this.cancelFns.delete(live.id);
-        this.stopPoll(live.id);
-        this.lastProgressNotify.delete(live.id);
-        this.lastEventAt.delete(live.id);
-        this.lastEventSig.delete(live.id);
-        this.unlistenFns.get(live.id)?.();
-        this.unlistenFns.delete(live.id);
-        this.touch(live.id);
-        this.notify();
-        return;
-      }
-      live.status = 'failed';
-      live.processing = false;
-      live.error = withRateLimitHint(adapterErrorMessage(error, 'Download failed'), this.settings.language);
-      this.cancelFns.delete(live.id);
-      this.stopPoll(live.id);
-      this.lastProgressNotify.delete(live.id);
-      this.lastEventAt.delete(live.id);
-      this.lastEventSig.delete(live.id);
-      this.unlistenFns.get(live.id)?.();
-      this.unlistenFns.delete(live.id);
-      this.touch(live.id);
-      this.notify();
+    } catch (error: unknown) {
+      if (!current()) return;
+      const message = adapterErrorMessage(error, 'Download failed');
+      if (this.applyTerminalEvent(item.id, { type: 'error', message })) this.processQueue();
     }
   }
 
   // Reordena por id: o índice visível é da lista filtrada, não do interno.
   moveQueuedItem(id: string, delta: -1 | 1): void {
-    const queued = this.items.filter(i => i.status === 'queued');
+    const queued = this.getQueuedDownloads();
     const from = queued.findIndex(i => i.id === id);
     if (from < 0) return;
     const to = from + delta;
@@ -930,8 +953,7 @@ class DownloadEngineClass {
     queued.splice(to, 0, moved);
 
     // Não-queued mantêm lugar; só a ordem dos queued muda.
-    const nonQueued = this.items.filter(i => i.status !== 'queued');
-    this.items = [...queued, ...nonQueued];
+    this.items = this.items.map(i => i.status === 'queued' ? queued.pop()! : i);
     this.notify();
   }
 
@@ -948,17 +970,19 @@ class DownloadEngineClass {
   // anterior ao `touch` — sem o re-find a transição ia para um órfão.
   // Retorna true numa transição real (chamador avança a fila).
   private applyTerminalEvent(id: string, data: any): boolean {
-    const live = this.items.find(i => i.id === id);
-    if (!live) return false;
+    const index = this.items.findIndex(i => i.id === id);
+    if (index < 0 || this.items[index].status !== 'downloading') return false;
+    // Preserva o status anterior para o comparador React.memo da lista.
+    const live = { ...this.items[index] };
     if (data.type === 'complete') {
-      if (live.status === 'paused' || live.status === 'cancelled') return false;
-      // Dedupe defensivo: `complete` repetido do mesmo ciclo é no-op, sem
-      // re-render nem persistência.
-      if (live.status === 'completed') return false;
       live.status = 'completed';
       live.progress = 100;
+      live.speed = 0;
+      live.eta = 0;
       live.processing = false;
+      live.activity = undefined;
       if (data.filePath) live.filePath = data.filePath;
+      if (data.publicUri) live.publicUri = data.publicUri;
       if (data.subWarning) live.subWarning = data.subWarning;
       if (data.size && data.size > 0) {
         live.sizeTotal = data.size;
@@ -966,22 +990,25 @@ class DownloadEngineClass {
       }
       live.finishedAt = new Date().toISOString();
     } else if (data.type === 'error') {
-      if (live.status === 'paused' || live.status === 'cancelled') return false;
-      // Mesmo dedupe do `complete`: erro duplicado não re-renderiza.
-      if (live.status === 'failed') return false;
       live.status = 'failed';
       live.processing = false;
-      live.error = withRateLimitHint(data.message || 'Download failed', this.settings.language);
+      const rawMsg = data.message || 'Download failed';
+      const localized = this.settings.language === 'en' && rawMsg.includes('Selecione a pasta de destino novamente nas configurações')
+        ? 'Destination folder is no longer accessible. Please reselect it in Settings.'
+        : rawMsg;
+      live.error = withRateLimitHint(localized, this.settings.language);
     } else {
       return false;
     }
+    this.items[index] = live;
+    this.attempts.delete(id);
+    this.stopPoll(id);
     this.cancelFns.delete(id);
     this.lastProgressNotify.delete(id);
     this.lastEventAt.delete(id);
     this.lastEventSig.delete(id);
     this.unlistenFns.get(id)?.();
     this.unlistenFns.delete(id);
-    this.touch(id);
     this.notify();
     return true;
   }
@@ -1024,13 +1051,12 @@ class DownloadEngineClass {
     const isAndroid = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
     if (shouldNotifyProgress(now, this.lastProgressNotify.get(item.id) ?? 0, isAndroid)) {
       this.lastProgressNotify.set(item.id, now);
-      this.touch(item.id);
-      this.notify(false);
+      this.notifyItem(item.id);
     }
   }
 
   // Poll de segurança (só Android): se o job sumiu, reconcilia na hora.
-  private async pollProgress(id: string) {
+  private async pollProgress(id: string, attempt: symbol) {
     const item = this.items.find(i => i.id === id);
     if (!item || item.status !== 'downloading') {
       this.stopPoll(id);
@@ -1048,6 +1074,7 @@ class DownloadEngineClass {
     } catch {
       return;
     }
+    if (this.attempts.get(id) !== attempt) return;
     if (!snap || snap.active !== true) {
       this.stopPoll(id);
       this.reconcileJob(id).catch(() => {});
@@ -1067,40 +1094,19 @@ class DownloadEngineClass {
   // Reconciliação direta de um job específico consultando o estado Kotlin no Android
   async reconcileJob(id: string) {
     if (typeof navigator === 'undefined' || !/Android/i.test(navigator.userAgent)) return;
-    const cur = this.items.find(i => i.id === id);
-    if (!cur || cur.status !== 'downloading') return;
+    const attempt = this.attempts.get(id);
+    if (!attempt || !this.cancelFns.has(id)) return;
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       const st: any = await invoke('ytdlp_job_state', { id });
-      if (!st || st.state !== 'finished') return;
-      if (st.ok && st.filePath) {
-        cur.status = 'completed';
-        cur.progress = 100;
-        cur.processing = false;
-        cur.filePath = st.filePath;
-        if (typeof st.size === 'number' && st.size > 0) {
-          cur.sizeTotal = st.size;
-          cur.sizeDownloaded = st.size;
-        }
-        cur.finishedAt = new Date().toISOString();
-      } else {
-        cur.status = 'failed';
-        cur.processing = false;
-        cur.error = typeof st.error === 'string' && st.error
-          ? st.error
-          : (this.settings.language === 'en'
-            ? 'Download interrupted in background — tap to retry'
-            : 'Download interrompido em segundo plano — toque para repetir');
-      }
-      this.cancelFns.delete(id);
-      this.lastProgressNotify.delete(id);
-      this.lastEventAt.delete(id);
-      this.lastEventSig.delete(id);
-      this.unlistenFns.get(id)?.();
-      this.unlistenFns.delete(id);
-      this.touch(id);
-      this.notify();
-      this.processQueue();
+      if (this.attempts.get(id) !== attempt || st?.state !== 'finished') return;
+      const terminal = st.ok && st.filePath
+        ? { type: 'complete', filePath: st.filePath, publicUri: st.publicUri, size: st.size, subWarning: st.subWarning }
+        : { type: 'error', message: st.error || (this.settings.language === 'en'
+          ? 'Download interrupted in background — tap to retry'
+          : 'Download interrompido em segundo plano — toque para repetir') };
+      this.stopPoll(id);
+      if (this.applyTerminalEvent(id, terminal)) this.processQueue();
     } catch {
       // Reconciliação silenciosa
     }
@@ -1138,7 +1144,7 @@ class DownloadEngineClass {
   }
 
   getQueuedDownloads(): DownloadItem[] {
-    return this.items.filter(i => i.status === 'queued');
+    return this.items.filter(i => i.status === 'queued').reverse();
   }
 
   getCompletedDownloads(): DownloadItem[] {

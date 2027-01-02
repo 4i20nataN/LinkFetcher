@@ -5,7 +5,6 @@ package com.linkfetcher.app
 import app.tauri.plugin.JSObject
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 
 internal object YtDlpParsing {
 
@@ -71,27 +70,6 @@ internal object YtDlpParsing {
             downloaded,
             total
         )
-    }
-
-    fun parseDestination(line: String): String? {
-        val t = line.trim()
-        val dest = "Destination: "
-        val di = t.indexOf(dest)
-        if (di >= 0) return t.substring(di + dest.length).trim()
-        val mergePrefix = "Merging formats into \""
-        val mi = t.indexOf(mergePrefix)
-        if (mi >= 0) {
-            val rest = t.substring(mi + mergePrefix.length)
-            val end = rest.indexOf('"')
-            if (end > 0) return rest.substring(0, end)
-        }
-        val marker = " has already been downloaded"
-        val ai = t.indexOf(marker)
-        if (ai >= 0) {
-            val di2 = t.indexOf("[download] ")
-            if (di2 >= 0) return t.substring(di2 + "[download] ".length, ai).trim()
-        }
-        return null
     }
 
     fun isPostProcessorLine(line: String): Boolean {
@@ -172,63 +150,6 @@ internal object YtDlpParsing {
         }
         obj.put("formats", out)
         return obj
-    }
-
-    fun isTempArtifact(name: String): Boolean {        return name.contains(".part") || name.endsWith(".ytdl") || name.endsWith(".temp") ||
-            name.endsWith(".tmp") || name.endsWith(".new") || name.contains(".cuttmp.") ||
-            name.endsWith(".cuttmp") || name.contains("-Frag")
-    }
-
-    // Sidecars (legenda/capa/metadados) nunca são o arquivo final: sem este
-    // filtro o fallback podia devolver um .vtt/.jpg como "download concluído".
-    fun isSidecar(name: String): Boolean {
-        val n = name.lowercase()
-        return n.endsWith(".vtt") || n.endsWith(".srt") || n.endsWith(".ass") ||
-            n.endsWith(".lrc") || n.endsWith(".srv1") || n.endsWith(".srv2") ||
-            n.endsWith(".ttml") || n.endsWith(".description") ||
-            n.endsWith(".info.json") || n.endsWith(".annotations.xml")
-    }
-
-    // Pasta de saída a partir do `-o` do argv (`/dir/nome.%(ext)s` → `/dir`).
-    fun outputDirFromArgv(argv: List<String>): File? {
-        val i = argv.indexOf("-o")
-        if (i < 0 || i + 1 >= argv.size) return null
-        val tpl = argv[i + 1]
-        val cut = tpl.indexOf("%(").takeIf { it >= 0 } ?: tpl.length
-        return File(tpl.substring(0, cut)).parentFile?.takeIf { it.isDirectory }
-    }
-
-    // Aguarda (poll 500ms) um arquivo novo não-temporário na pasta — cobre o
-    // caso em que o mp3 Convertido pousa depois do retorno das callbacks.
-    fun waitForRecentFile(dir: File?, sinceMs: Long, timeoutMs: Long): String? {
-        if (dir == null) return null
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            val best = dir.listFiles()
-                ?.filter { f -> f.isFile && !isTempArtifact(f.name) && !isSidecar(f.name) && f.lastModified() >= sinceMs && f.length() > 0 }
-                ?.maxByOrNull { it.lastModified() }
-            if (best != null) return best.absolutePath
-            try {
-                Thread.sleep(500)
-            } catch (_: InterruptedException) {
-                break
-            }
-        }
-        return null
-    }
-
-    fun removeTempVariants(base: File): Int {
-        var removed = 0
-        if (isTempArtifact(base.name) && base.delete()) removed++
-        for (suffix in listOf(".part", ".ytdl", ".temp", ".tmp", ".new")) {
-            if (File(base.absolutePath + suffix).delete()) removed++
-        }
-        base.parentFile?.listFiles()?.forEach { f ->
-            if (f.name.startsWith(base.name) && f.name.length > base.name.length &&
-                (f.name.contains(".cuttmp.") || f.name.contains("-Frag")) && f.delete()
-            ) removed++
-        }
-        return removed
     }
 
     fun cleanError(stderr: String): String {

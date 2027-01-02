@@ -2,6 +2,7 @@
 // .part, cancel apaga). Remover ativo sempre mata antes de tirar da lista.
 import { describe, expect, it, beforeEach } from 'vitest';
 import { DownloadEngine } from './DownloadEngine';
+import { createNotificationTracker } from './notificationTransitions';
 import type { DownloadItem } from '../../types';
 
 function fakeItem(status: DownloadItem['status']): DownloadItem {
@@ -150,5 +151,25 @@ describe('evento terminal no objeto vivo (regressão memo 48f01b3)', () => {
     st.items = [fakeItem('downloading')];
     expect(st.applyTerminalEvent('dl_inexistente', { type: 'complete' })).toBe(false);
     expect(st.items[0].status).toBe('downloading');
+  });
+});
+
+describe('notificações do desktop', () => {
+  it('ignora o histórico inicial e notifica cada transição terminal, inclusive após retry', () => {
+    const track = createNotificationTracker();
+    const history = fakeItem('completed');
+    const item = fakeItem('queued');
+    expect(track([history])).toEqual([]);
+    expect(track([history, item])).toEqual([]);
+    item.status = 'downloading';
+    expect(track([history, item])).toEqual([]);
+    item.status = 'failed';
+    expect(track([history, item])).toEqual([item]);
+    expect(track([history, item])).toEqual([]);
+    item.status = 'queued';
+    expect(track([item])).toEqual([]);
+    item.status = 'completed';
+    expect(track([item])).toEqual([item]);
+    expect(track([item])).toEqual([]);
   });
 });

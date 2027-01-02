@@ -179,3 +179,49 @@ describe('FIX 4 — addMany: 1 save por lote, semântica idêntica ao loop', () 
     expect(setItem.mock.calls.filter(c => c[0] === KEY).length).toBe(1);
   });
 });
+
+describe('fila e ações em lote', () => {
+  it('agenda pela prioridade exibida após mover, persistir e restaurar', () => {
+    const busy = Array.from({ length: DEFAULT_SETTINGS.maxConcurrent }, () => fakeItem({ status: 'downloading' }));
+    st().items = busy;
+    DownloadEngine.addMany([req('first'), req('second'), req('third')]);
+    const queued = DownloadEngine.getQueuedDownloads();
+    expect(queued.map(i => i.url)).toEqual(['first', 'second', 'third']);
+    DownloadEngine.moveQueuedItem(queued[1].id, -1);
+    st().items = [];
+    st().loadState();
+    expect(DownloadEngine.getItems().filter(i => i.status === 'queued').map(i => i.url))
+      .toEqual(['second', 'first', 'third']);
+    // Volta a ocupar todas as vagas, libera apenas uma via pausa individual.
+    for (const item of st().items) if (item.status === 'paused') item.status = 'downloading';
+    const engine = DownloadEngine as unknown as { startDownload: (item: DownloadItem) => Promise<void> };
+    const start = vi.spyOn(engine, 'startDownload').mockResolvedValue(undefined);
+    try {
+      DownloadEngine.pauseDownload(busy[0].id);
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(start.mock.calls[0][0].url).toBe('second');
+    } finally {
+      start.mockRestore();
+    }
+  });
+
+  it('pausa e cancela em uma gravação por ação, preservando o histórico', () => {
+    const { setItem } = installStorage();
+    st().items = [fakeItem({ status: 'downloading' }), ...Array.from({ length: 999 }, () => fakeItem()), fakeItem({ status: 'completed' })];
+    const listener = vi.fn();
+    DownloadEngine.addListener(listener);
+    listener.mockClear();
+    try {
+      DownloadEngine.pauseAll();
+      expect(DownloadEngine.getPausedDownloads()).toHaveLength(1000);
+      expect(listener).toHaveBeenCalledTimes(1);
+      DownloadEngine.cancelAll();
+      expect(DownloadEngine.getCancelledDownloads()).toHaveLength(1000);
+      expect(DownloadEngine.getCompletedDownloads()).toHaveLength(1);
+      expect(listener).toHaveBeenCalledTimes(2);
+      expect(setItem.mock.calls.filter(c => c[0] === KEY)).toHaveLength(2);
+    } finally {
+      DownloadEngine.removeListener(listener);
+    }
+  });
+});

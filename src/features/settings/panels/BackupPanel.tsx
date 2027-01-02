@@ -8,6 +8,7 @@ import {
 } from '../../../components/ThemeWrapper';
 import { AnimatedCard } from '../../../animation/AnimatedCard';
 import { fadeIn } from '../../../animation/variants';
+import { hasPendingDownloads } from '../../../core/storage/downloadGuard';
 import { StorageService } from '../../../core/storage/Storage';
 
 export interface BackupPanelProps {
@@ -36,7 +37,10 @@ export function BackupPanel({ settings, t, isAndroid, mobileDir, showToast }: Ba
         const filename = `linkfetcher-links-${stamp}.json`;
         const filePath = await join(dir, filename);
         await writeFile(filePath, new TextEncoder().encode(dataStr));
-        await invoke('plugin:ytdlp|publishFile', { path: filePath });
+        await invoke('plugin:ytdlp|publishFile', {
+          path: filePath,
+          subdir: settings.mobilePublicSubdir ?? 'LinkFetcher',
+        });
         showToast(t('backupSuccess'));
         return;
       }
@@ -58,14 +62,33 @@ export function BackupPanel({ settings, t, isAndroid, mobileDir, showToast }: Ba
 
   const handleImport = () => {
     if (!importText.trim()) return;
+    const en = settings.language === 'en';
+    if (hasPendingDownloads()) {
+      showToast(en
+        ? 'Finish or cancel active, queued and paused downloads before importing.'
+        : 'Conclua ou cancele os downloads ativos, na fila e pausados antes de importar.');
+      return;
+    }
     const result = StorageService.importLinksBackup(importText);
-    if (result.errors.length === 0 && result.imported > 0) {
-      showToast(`${settings.language === 'en' ? 'Imported' : 'Importado'} ${result.imported} ${settings.language === 'en' ? 'items' : 'itens'}. ${settings.language === 'en' ? 'Restarting...' : 'Reiniciando...'}`);
-      setTimeout(() => { window.location.reload(); }, 1000);
-    } else if (result.imported === 0) {
+    if (result.errors[0] === 'storage') {
+      showToast(en
+        ? 'Could not save the backup. Check local data and available space.'
+        : 'Falha ao salvar o backup. Verifique os dados locais e o espaço disponível.');
+    } else if (result.errors.length) {
       showToast(t('importFailed'));
+    } else if (!result.imported) {
+      showToast(en
+        ? `No new links. Duplicates skipped: ${result.duplicates}.`
+        : `Nenhum link novo. Duplicados ignorados: ${result.duplicates}.`);
     } else {
-      showToast(`${settings.language === 'en' ? 'Imported' : 'Importado'} ${result.imported} ${settings.language === 'en' ? 'items' : 'itens'} (${result.errors.join(', ')})`);
+      // Persiste a mensagem no sessionStorage para sobreviver ao reload imediato.
+      const msg = en
+        ? `Imported ${result.imported} links. Duplicates skipped: ${result.duplicates}.`
+        : `Importados ${result.imported} links. Duplicados ignorados: ${result.duplicates}.`;
+      try {
+        sessionStorage.setItem('lf-import-toast', msg);
+      } catch { /* ignore */ }
+      window.location.reload();
     }
   };
 

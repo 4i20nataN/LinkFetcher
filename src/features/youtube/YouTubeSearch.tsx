@@ -11,29 +11,7 @@ import {
 } from '../../components/ThemeWrapper';
 import { searchVideosWithAdapter, adapterErrorMessage } from '../../core/ytdlp/YtDlpAdapter';
 
-const CACHE_MAX = 20;
-const CACHE_TTL_MS = 10 * 60 * 1000;
-const searchCache = new Map<string, { at: number; value: SearchResult[] }>();
-
-function cacheGet(key: string): SearchResult[] | undefined {
-  const hit = searchCache.get(key);
-  if (hit === undefined) return undefined;
-  if (Date.now() - hit.at >= CACHE_TTL_MS) {
-    searchCache.delete(key);
-    return undefined;
-  }
-  searchCache.delete(key);
-  searchCache.set(key, hit);
-  return hit.value;
-}
-
-function cacheSet(key: string, value: SearchResult[]) {
-  if (searchCache.size >= CACHE_MAX) {
-    const firstKey = searchCache.keys().next().value!;
-    searchCache.delete(firstKey);
-  }
-  searchCache.set(key, { at: Date.now(), value });
-}
+import { searchCache } from '../../core/ytdlp/metadataCache';
 
 const SearchResultCard = React.memo<{
   video: SearchResult;
@@ -110,9 +88,11 @@ export const YouTubeSearch: React.FC = () => {
 
   // Desmontou com busca em voo: não deixa órfão (lê o ref no cleanup).
   useEffect(() => {
-    return () => killPreviousSearch(lastSearchId.current);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    return () => {
+      abortRef.current?.abort();
+      killPreviousSearch(lastSearchId.current);
+    };
+  }, [killPreviousSearch]);
 
   const handleSelectVideo = useCallback((videoUrl: string) => {
     setSelectedUrl(videoUrl);
@@ -128,21 +108,23 @@ export const YouTubeSearch: React.FC = () => {
 
     abortRef.current?.abort();
     killPreviousSearch(lastSearchId.current);
+    lastSearchId.current = null;
+    setError(null);
+    const cacheKey = query.trim().toLowerCase();
+    const cached = searchCache.get(cacheKey);
+    if (cached) {
+      setSearching(false);
+      setResults(cached);
+      return;
+    }
+
     const controller = new AbortController();
     abortRef.current = controller;
     searchSeq.current += 1;
     const searchId = `search-${Date.now().toString(36)}-${searchSeq.current}`;
     lastSearchId.current = searchId;
 
-    const cacheKey = query.trim().toLowerCase();
-    const cached = cacheGet(cacheKey);
-    if (cached) {
-      setResults(cached);
-      return;
-    }
-
     setSearching(true);
-    setError(null);
 
     try {
       const data: SearchResult[] = await searchVideosWithAdapter({
@@ -153,18 +135,19 @@ export const YouTubeSearch: React.FC = () => {
       });
       if (!controller.signal.aborted) {
         setResults(data);
-        cacheSet(cacheKey, data);
+        searchCache.set(cacheKey, data);
       }
-    } catch (err: any) {
+    } catch (err) {
       if (!controller.signal.aborted) {
         setError(adapterErrorMessage(err, 'Search failed'));
       }
     } finally {
       if (!controller.signal.aborted) {
+        lastSearchId.current = null;
         setSearching(false);
       }
     }
-  }, [query]);
+  }, [query, killPreviousSearch]);
 
   return (
     <div className="max-w-4xl mx-auto space-y-6 py-2 md:py-6 px-4">

@@ -1,6 +1,13 @@
-//! Search — replica exata de YtDlpSearch.ts (query por plataforma + 9 campos).
+//! Busca por plataforma com limite de resultados e cancelamento.
 
+use std::time::Duration;
 use tauri::AppHandle;
+
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(90);
+
+fn result_limit(options: &SearchOptions) -> u32 {
+    options.max_results.unwrap_or(10).clamp(1, 100)
+}
 
 #[derive(serde::Deserialize, serde::Serialize)]
 pub struct SearchOptions {
@@ -43,7 +50,10 @@ fn pct_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric()
-            || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')')
+            || matches!(
+                b,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            )
         {
             out.push(b as char);
         } else {
@@ -84,7 +94,30 @@ pub async fn ytdlp_search(
         #[serde(default)]
         results: Vec<SearchResult>,
     }
-    let res: SearchResponse = crate::mobile_ytdlp::call_mobile(&app, "search", &options).await?;
+    let max = result_limit(&options);
+    let options = SearchOptions {
+        max_results: Some(max),
+        ..options
+    };
+    let mut res: SearchResponse = match tokio::time::timeout(
+        SEARCH_TIMEOUT,
+        crate::mobile_ytdlp::call_mobile(&app, "search", &options),
+    )
+    .await
+    {
+        Ok(res) => res?,
+        Err(_) => {
+            if let Some(id) = &options.search_id {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    crate::mobile_ytdlp::cancel_mobile(&app, id, false),
+                )
+                .await;
+            }
+            return Err("Busca: tempo esgotado".into());
+        }
+    };
+    res.results.truncate(max as usize);
     Ok(res.results)
 }
 
@@ -96,9 +129,12 @@ pub async fn ytdlp_search(
     options: SearchOptions,
 ) -> Result<Vec<SearchResult>, String> {
     let bin = super::binary::ytdlp_path(&app)?;
-    let max = options.max_results.unwrap_or(10);
+    let max = result_limit(&options);
     let mut args = vec![
+        "--ignore-config".into(),
         "--flat-playlist".into(),
+        "--playlist-end".into(),
+        max.to_string(),
         "--dump-json".into(),
         "--no-download".into(),
         // Zero resíduo fora dos downloads (paridade com probe/download).
@@ -115,116 +151,164 @@ pub async fn ytdlp_search(
     args.push(build_query(&options.platform, &options.query, max));
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.args(&args);
-    cmd.kill_on_drop(true);
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-    crate::proc::hide_console(&mut cmd);
-    let mut spawned = cmd.spawn().map_err(|e| e.to_string())?;
-    // Tira os pipes antes de registrar: o waiter nunca segura o lock do
-    // filho (poll com try_wait), então o kill do `ytdlp_cancel` entra na
-    // hora em vez de enfileirar atrás da espera. Kill de busca nunca apaga
-    // .part (cleanup=false): só interrompe o yt-dlp órfão.
-    let stdout = spawned.stdout.take();
-    let stderr = spawned.stderr.take();
-    let registered_sid = options.search_id.clone().unwrap_or_else(|| {
-        format!(
-            "search-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        )
-    });
-    let arc = std::sync::Arc::new(tokio::sync::Mutex::new(spawned));
-    crate::fs::register_cancel(registered_sid.clone(), arc.clone());
-    let exit_status = loop {
-        let exited = arc.lock().await.try_wait();
-        let exited = match exited {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = crate::fs::unregister_cancel(&registered_sid);
-                return Err(e.to_string());
-            }
-        };
-        match exited {
-            Some(st) => break st,
-            // Busca plana resolve em segundos: poll de 50ms é ruído zero.
-            None => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
-        }
-    };
-    let _ = crate::fs::unregister_cancel(&registered_sid);
-    // Morto por sinal = cancelado pelo frontend (o abort descarta o erro).
-    if exit_status.code().is_none() {
-        return Err("busca cancelada".into());
-    }
-    let mut out_buf = Vec::new();
-    if let Some(mut so) = stdout {
-        use tokio::io::AsyncReadExt as _;
-        let _ = so.read_to_end(&mut out_buf).await;
-    }
-    let mut err_buf = Vec::new();
-    if let Some(mut se) = stderr {
-        use tokio::io::AsyncReadExt as _;
-        let _ = se.read_to_end(&mut err_buf).await;
-    }
-    if !exit_status.success() {
-        return Err(format!(
-            "Search failed: {}",
-            String::from_utf8_lossy(&err_buf)
-        ));
-    }
-    let text = String::from_utf8_lossy(&out_buf);
+    let id = options
+        .search_id
+        .unwrap_or_else(|| super::next_id("search"));
+    run_search(&mut cmd, &id, max, SEARCH_TIMEOUT).await
+}
+
+#[cfg(not(target_os = "android"))]
+async fn run_search(
+    cmd: &mut tokio::process::Command,
+    id: &str,
+    max: u32,
+    timeout: Duration,
+) -> Result<Vec<SearchResult>, String> {
+    let mut job = crate::fs::desktop::Job::start(id)?;
     let mut results = Vec::new();
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let Ok(item) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        let thumbnail = {
-            let t = str_field(&item, &["thumbnail"]);
-            if !t.is_empty() {
-                t
-            } else {
-                item.get("thumbnails")
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|t| t.get("url"))
-                    .and_then(|u| u.as_str())
-                    .unwrap_or("")
-                    .to_owned()
+    let mut budget = 16 * 1024 * 1024_usize;
+    let (status, stderr) = tokio::time::timeout(
+        timeout,
+        job.run(cmd, |line| {
+            if results.len() >= max as usize || budget == 0 {
+                return;
             }
-        };
-        results.push(SearchResult {
-            id: str_field(&item, &["id"]),
-            title: {
-                let t = str_field(&item, &["title"]);
-                if t.is_empty() {
-                    "Unknown".into()
-                } else {
-                    t
+            budget = budget.saturating_sub(line.len());
+            if budget > 0 {
+                if let Some(item) = parse_result(line) {
+                    results.push(item);
                 }
-            },
-            url: str_field(&item, &["url", "webpage_url"]),
-            thumbnail,
-            duration: item
-                .get("duration")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0),
-            duration_string: {
-                let d = str_field(&item, &["duration_string"]);
-                if d.is_empty() {
-                    "0:00".into()
-                } else {
-                    d
-                }
-            },
-            view_count: item
-                .get("view_count")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0),
-            uploader: str_field(&item, &["uploader", "channel"]),
-            description: str_field(&item, &["description"]),
-        });
+            }
+        }),
+    )
+    .await
+    .map_err(|_| "Busca: tempo esgotado".to_string())??;
+    job.commit()?;
+    if !status.success() {
+        return Err(format!("Search failed: {stderr}"));
+    }
+    if budget == 0 {
+        return Err("Busca: resposta muito grande".into());
     }
     Ok(results)
+}
+
+fn parse_result(line: &str) -> Option<SearchResult> {
+    let item = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    let url = str_field(&item, &["webpage_url", "url"]);
+    if url.is_empty() {
+        return None;
+    }
+    let thumbnail = {
+        let t = str_field(&item, &["thumbnail"]);
+        if !t.is_empty() {
+            t
+        } else {
+            item.get("thumbnails")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|t| t.get("url"))
+                .and_then(|u| u.as_str())
+                .unwrap_or("")
+                .to_owned()
+        }
+    };
+    Some(SearchResult {
+        id: str_field(&item, &["id"]),
+        title: {
+            let t = str_field(&item, &["title"]);
+            if t.is_empty() {
+                "Unknown".into()
+            } else {
+                t
+            }
+        },
+        url,
+        thumbnail,
+        duration: item.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        duration_string: {
+            let d = str_field(&item, &["duration_string"]);
+            if d.is_empty() {
+                "0:00".into()
+            } else {
+                d
+            }
+        },
+        view_count: item.get("view_count").and_then(|v| v.as_u64()).unwrap_or(0),
+        uploader: str_field(&item, &["uploader", "channel"]),
+        description: str_field(&item, &["description"]),
+    })
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use super::*;
+    use tokio::process::Command;
+
+    #[test]
+    fn chooses_webpage_and_skips_malformed_results() {
+        let item = parse_result(r#"{"url":"stream","webpage_url":"page","title":"São Paulo","thumbnails":[{"url":"cover"}]}"#).unwrap();
+        assert_eq!(item.url, "page");
+        assert_eq!(item.thumbnail, "cover");
+        assert_eq!(item.title, "São Paulo");
+        assert!(parse_result("warning").is_none());
+        assert!(parse_result("{}").is_none());
+    }
+
+    #[test]
+    fn search_process_fixture() {
+        // Este teste também é o executável filho, inclusive no Windows.
+        let Ok(mode) = std::env::var("LF_SEARCH_FIXTURE") else {
+            return;
+        };
+        if mode == "hang" {
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        let padding = "x".repeat(4096);
+        for _ in 0..512 {
+            println!("{padding}");
+            eprintln!("{padding}");
+        }
+        for url in ["first", "second", "third"] {
+            println!(r#"{{"url":"{url}"}}"#);
+        }
+    }
+
+    fn fixture(mode: &str) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["search_process_fixture", "--nocapture"])
+            .env("LF_SEARCH_FIXTURE", mode);
+        cmd
+    }
+
+    #[tokio::test]
+    async fn drains_both_pipes_and_caps_output() {
+        let results = run_search(
+            &mut fixture("flood"),
+            "search-flood",
+            2,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].url, "first");
+        assert_eq!(results[1].url, "second");
+    }
+
+    #[tokio::test]
+    async fn timeout_releases_job_id() {
+        let error = run_search(
+            &mut fixture("hang"),
+            "search-hang",
+            2,
+            Duration::from_millis(100),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error.contains("tempo esgotado"));
+        assert!(crate::fs::desktop::Job::start("search-hang").is_ok());
+    }
 }

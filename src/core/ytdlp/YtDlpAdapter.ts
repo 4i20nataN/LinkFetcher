@@ -1,3 +1,4 @@
+import { probeCache } from './metadataCache';
 import type { ProbeOptions, SearchOptions, SearchResult } from '../../types';
 
 function isTauri(): boolean {
@@ -32,43 +33,16 @@ export function adapterErrorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
-function isAndroid(): boolean {
-  return typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
-}
-
+import { isAndroid } from '../platform';
 export { isAndroid };
 
-// Cache do dump-json por URL com TTL curto (probe custa segundos no Android).
-const PROBE_CACHE_TTL_MS = 10 * 60 * 1000;
-// Teto de 10 entradas (~10MB).
-const PROBE_CACHE_MAX = 10;
-const probeCache = new Map<string, { at: number; data: any }>();
-
-function probeCacheKey(options: ProbeOptions): string {
-  return `${options.url}::${options.proxy ?? ''}`;
-}
-
-export async function probeUrlWithAdapter(options: ProbeOptions): Promise<any> {
-  const key = probeCacheKey(options);
-  const hit = probeCache.get(key);
-  if (hit && Date.now() - hit.at < PROBE_CACHE_TTL_MS) {
-    return hit.data;
-  }
-  probeCache.delete(key);
-  let data: any;
-  if (isTauri()) {
-    data = await callTauri<any>('ytdlp_probe', options);
-  } else if (isDesktop()) {
-    data = await callDesktop<any>('yt-dlp-probe', options);
-  } else {
+export function probeUrlWithAdapter(options: ProbeOptions): Promise<Record<string, unknown>> {
+  const key = JSON.stringify([options.url, options.proxy ?? '']);
+  return probeCache.load(key, async () => {
+    if (isTauri()) return callTauri<Record<string, unknown>>('ytdlp_probe', options);
+    if (isDesktop()) return callDesktop<Record<string, unknown>>('yt-dlp-probe', options);
     throw new Error('No transport available (requires app)');
-  }
-  probeCache.set(key, { at: Date.now(), data });
-  if (probeCache.size > PROBE_CACHE_MAX) {
-    const oldest = probeCache.keys().next().value;
-    if (oldest !== undefined) probeCache.delete(oldest);
-  }
-  return data;
+  });
 }
 
 export async function probePlaylistWithAdapter(options: { url: string; proxy?: string }): Promise<any> {

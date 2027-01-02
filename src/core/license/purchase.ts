@@ -38,7 +38,7 @@ export function formatBRL(v: number): string {
 }
 
 /** Sitekey pública do Turnstile (anti-robô). '' = desligado. */
-export const TURNSTILE_SITE_KEY = '';
+export const TURNSTILE_SITE_KEY = '0x4AAAAAAHNhUKOFtBuACuCT';
 
 /** E-mail válido (único contato aceito na compra). */
 export function validEmail(s: string): boolean {
